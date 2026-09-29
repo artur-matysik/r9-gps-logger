@@ -1,0 +1,60 @@
+# R9 GPS Logger — Backend API
+
+Node.js & Express REST API for persistent storage, indexing, and management of GPS track logs and session metadata.
+
+---
+
+## Features
+
+* **Multi-Format Telemetry Parsing:** Accepts `.txt` (NMEA), `.csv` (RaceBox), and `.vbo` (VBOX) files.
+* **Direct Binary Uploads:** High-efficiency raw binary endpoint (`/api/sessions/upload-raw`) tailored for ESP32 and Android Relay streaming.
+* **Duplicate Detection:** Automatic 10-second timestamp comparison to avoid importing duplicate track sessions.
+* **Equipment & Track Profiles:** Persists rider profiles, bike profiles, and start/finish line definitions.
+
+---
+
+## Local Development
+
+### Prerequisites
+* Node.js v20+ and npm.
+
+### Setup & Run
+```bash
+cd backend
+
+# Install dependencies
+npm install
+
+# Start development server with hot-reload
+npm run dev
+```
+The server will start on `http://localhost:3000`.
+
+---
+
+## Docker Deployment (Production)
+
+In production or on a homelab server, the backend runs alongside the frontend via Docker Compose:
+
+```bash
+# In the web-app directory
+docker compose up -d --build
+```
+
+The container maps persistent telemetry files to the host volume at `data/`.
+
+---
+
+## API Endpoints Reference
+
+| Method | Endpoint | Description |
+| :--- | :--- | :--- |
+| `POST` | `/api/sessions/upload` | Multipart form-data upload for web-app drag-and-drop |
+| `POST` | `/api/sessions/upload-raw` | Raw streaming upload for ESP32 / Android Relay |
+| `GET` | `/api/sessions` | List all historical sessions |
+| `GET` | `/api/sessions/:id` | Get metadata for a specific session |
+| `GET` | `/api/sessions/:id/data`| Download raw telemetry data file |
+| `PUT` | `/api/sessions/:id` | Update session metadata (notes, rider, bike) |
+| `DELETE` | `/api/sessions/:id` | Delete session and associated telemetry file |
+| `GET/PUT`| `/api/config` | Manage rider and bike configuration |
+| `GET/PUT`| `/api/tracks` | Manage pre-defined track start/finish lines |

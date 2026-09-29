@@ -1,0 +1,21 @@
+{
+  "bluetooth": {
+    "stream": true
+  },
+  "logging": {
+    "frequency_hz": 10,
+    "timezone_offset": 8.0
+  },
+  "telegram": {
+    "send_log": true
+  },
+  "homelab": {
+    "host": "<YOUR_HOMELAB_IP>",
+    "port": 3000
+  },
+  "buttons": {
+    "start_stop": 4,
+    "rate": 3,
+    "sync": 1
+  }
+}

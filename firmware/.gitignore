@@ -1,0 +1,7 @@
+.pio/
+.cache/
+compile_commands.json
+config.h
+src/config.h
+!config_example.h
+!src/config_example.h
