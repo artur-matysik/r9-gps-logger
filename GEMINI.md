@@ -12,6 +12,7 @@ All architectural contracts, hardware behavioral specifications, networking quir
 3. [**`agents/android-relay-spec.md`**](agents/android-relay-spec.md): Store-and-forward architecture and HTTP upload contracts.
 4. [**`agents/backend-spec.md`**](agents/backend-spec.md): Telemetry endpoints, raw streaming upload handling, and JSON session storage.
 5. [**`agents/web-app-spec.md`**](agents/web-app-spec.md): NMEA parsing, Turf.js lap detection mathematics, and chart synchronization.
+6. [**`agents/local-env.md`**](agents/local-env.md) *(Gitignored)*: Host-specific binary paths (e.g. PlatformIO `pio.exe` location) and PowerShell execution instructions.
 
 ---
 
@@ -35,3 +36,8 @@ All architectural contracts, hardware behavioral specifications, networking quir
 ### 3. Firmware Specification Alignment
 * You MUST remain strictly aligned with the functional specifications outlined in [**`agents/firmware-spec.md`**](agents/firmware-spec.md).
 * Whenever any new firmware functionality is introduced, removed, or updated, you MUST immediately update `agents/firmware-spec.md` to reflect those changes.
+
+### 4. Local Machine Tool Execution (PlatformIO)
+* Consult [**`agents/local-env.md`**](agents/local-env.md) for host-specific binary paths.
+* In Windows PowerShell, `pio` is NOT in the global `PATH`. NEVER invoke bare `pio run`. Always invoke PlatformIO via the call operator:
+  `& "$env:USERPROFILE\.platformio\penv\Scripts\pio.exe" <args>` with working directory in `firmware/`.

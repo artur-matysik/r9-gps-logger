@@ -35,3 +35,5 @@ This directory contains the technical specifications, architectural contracts, h
    - Node.js/Express telemetry ingestion, raw stream endpoints, JSON session storage, and CORS/proxy contracts.
 5. [Web Application Architecture Specification](web-app-spec.md)
    - React PWA telemetry visualization, NMEA parser edge cases, Turf.js lap detection math, and ECharts performance.
+6. [Local Host Environment & Tool Execution Guide](local-env.md) *(Gitignored)*
+   - Host-specific binary paths (`pio.exe`, Python venv) and PowerShell command syntax.

@@ -67,3 +67,10 @@ track-logs/
 *.code-workspace
 .DS_Store
 Thumbs.db
+
+# ==========================================
+# Host-Specific Agent Files
+# ==========================================
+agents/local-env.md
+agents/*local*
+
