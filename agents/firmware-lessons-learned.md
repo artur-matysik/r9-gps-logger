@@ -31,10 +31,8 @@ This document archives technical lessons, hardware quirks, and embedded debuggin
 * **Solution:** Use standard C `time.h`: populate `struct tm`, convert to epoch with `mktime()`, add `timezone_offset * 3600`, and format with `gmtime()`.
 
 ## 6. Wi-Fi & Bluetooth Single-Antenna Coexistence
-* **Problem:** Wi-Fi throughput dropped drastically when Bluetooth was running, or IDF threw `abort() was called in coex_core_disable`.
-* **Solution:** 
-  * During sync upload: Shut down WiFi first (`WiFi.disconnect`, `WiFi.mode(WIFI_OFF)`), then stop Bluetooth (`SerialBT.end()`, `btStop()`), then switch to pure STA mode (`WiFi.mode(WIFI_STA)`).
-  * During web app file download: Temporarily call `SerialBT.end()` for the duration of the download, then re-enable with `SerialBT.begin("R9-GPS-Logger")`.
+* **Problem:** Calling `SerialBT.end()` / `btStop()` and subsequently attempting to re-initialize Classic Bluetooth via `SerialBT.begin()` causes ESP-IDF to panic with `abort() was called in coex_core_disable` or a Guru Meditation exception. The ESP32 Bluetooth controller and Bluedroid stack cannot be safely re-initialized in-memory while Wi-Fi is active.
+* **Solution:** Keep Bluetooth initialized continuously. Do not call `SerialBT.end()` or `btStop()` during Wi-Fi STA sync or browser downloads. Wi-Fi AP $\leftrightarrow$ STA mode switching works completely reliably while Bluetooth is active, without any coexistence aborts or chip restarts.
 
 ## 7. Wi-Fi Power Brownout Mitigation
 * **Problem:** ESP32 silently dropped packets or hung during high-throughput Wi-Fi transmissions on USB power.
@@ -42,6 +40,10 @@ This document archives technical lessons, hardware quirks, and embedded debuggin
 * **Solution:** Lower Wi-Fi TX power to `WiFi.setTxPower(WIFI_POWER_8_5dBm)`. This completely stabilizes power rails on all USB sources.
 
 ## 8. GPS Serial RX Buffer Overflows
-* **Problem:** Malformed or spliced NMEA sentences appeared in log files during heavy logging.
-* **Cause:** SD card block erases occasionally stall execution for 50-100ms. At 115200 baud, the default 256/1024-byte hardware UART RX buffer overflowed.
-* **Solution:** Expand UART RX buffer to 4096 bytes via `gpsSerial.setRxBufferSize(4096)`.
+* **Problem:** Malformed or spliced NMEA sentences appeared in log files during heavy logging or blocking network operations.
+* **Cause:** SD card block erases occasionally stall execution for 50-100ms, and blocking HTTP file transfers can take several seconds. At 115200 baud (10Hz GPS), the default 256/1024-byte hardware UART RX buffer overflowed.
+* **Solution:** Expand UART RX buffer to 8192 bytes via `gpsSerial.setRxBufferSize(8192)` and actively drain incoming sentences with `pumpGps()` during network operations.
+
+## 9. Warm Reboot into Clean Heap Architecture (`bootIntoSync`)
+* **Problem:** Attempting to perform high-throughput Wi-Fi file uploads in-place while Bluetooth Classic (`BluetoothSerial`), 10Hz GPS UART buffers, and WebServer are actively running causes severe single-antenna RF coexistence contention, LwIP socket buffer starvation (`write(): fail on fd 48, errno: 11`), and SRAM fragmentation (`malloc(1460)` failing with `too less ram / code -8`).
+* **Solution:** Use the warm reboot pattern (`bootIntoSync = true; ESP.restart()`). On reboot, `setup()` detects `bootIntoSync` and executes `syncAllLogs()` before Bluetooth Classic, GPS UART, or WebServer are initialized. This provides 250KB+ of completely clean, contiguous heap and gives Wi-Fi 100% unimpeded ownership of the 2.4 GHz radio. Once sync completes, the chip executes `ESP.restart()`, returning seamlessly to normal operation with full peripherals active.

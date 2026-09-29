@@ -22,3 +22,15 @@
 
 // Talk to @userinfobot on Telegram to get your Chat ID
 #define TELEGRAM_CHAT_ID "<YOUR_TELEGRAM_CHAT_ID>"
+
+// Physical Button Pin Mappings
+#define BUTTON_1_PIN 14 // Button 1
+#define BUTTON_2_PIN 27 // Button 2
+#define BUTTON_3_PIN 33 // Button 3
+#define BUTTON_4_PIN 32 // Button 4
+
+// Default Button Function Assignments (1, 2, 3, 4 or -1 to disable)
+#define DEFAULT_BTN_START_STOP 4 // Button 4 (GPIO 32)
+#define DEFAULT_BTN_RATE       3 // Button 3 (GPIO 33)
+#define DEFAULT_BTN_SYNC       1 // Button 1 (GPIO 14)
+#define DEFAULT_BTN_WIFI       2 // Button 2 (GPIO 27) -> Toggles Wi-Fi AP On/Off

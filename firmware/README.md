@@ -22,7 +22,7 @@ Firmware for the R9 GPS Logger built on the ESP32-WROOM-32E and u-blox NEO-8M GN
 | **SD Card SCK** | **GPIO 18** | SPI Clock (Configured for 20MHz SPI) |
 | **BOOT Button** | **GPIO 0** | Hardcoded to Toggle Logging (Start / Stop) |
 | **Button 1 (SYNC)** | **GPIO 14** | Initiates Sync upload sequence |
-| **Button 2 (Unused)**| **GPIO 27** | Configurable via `config.json` |
+| **Button 2 (WIFI)** | **GPIO 27** | Toggles Wi-Fi Access Point (Web UI) On / Off |
 | **Button 3 (RATE)** | **GPIO 33** | Cycles GPS rate (1Hz $\rightarrow$ 5Hz $\rightarrow$ 10Hz) |
 | **Button 4 (LOG)** | **GPIO 32** | External Toggle Logging button |
 
@@ -35,6 +35,8 @@ Firmware for the R9 GPS Logger built on the ESP32-WROOM-32E and u-blox NEO-8M GN
 * **Solid Green:** GPS has a valid 2D/3D fix.
 * **Blinking Red:** Actively writing a session to the SD card.
 * **Solid Purple/Pink:** Connected to Wi-Fi Hotspot, uploading logs.
+* **2x Cyan Blinks:** Wi-Fi AP turned ON.
+* **2x Yellow/Orange Blinks:** Wi-Fi AP turned OFF.
 * **3x Green Blinks:** File upload succeeded.
 * **3x Red Blinks:** File upload failed.
 * **3x Yellow Blinks:** Could not connect to Wi-Fi Hotspot.
@@ -43,24 +45,23 @@ Firmware for the R9 GPS Logger built on the ESP32-WROOM-32E and u-blox NEO-8M GN
 
 ## Configuration
 
-### 1. Static Secrets (`config.h`)
-Private credentials (Wi-Fi hotspot, Telegram token) are compiled directly into firmware:
-1. Copy `config_example.h` to `src/config.h`:
+### 1. Compile-Time Configuration & Pin Mappings (`src/config.h`)
+Private credentials, button pin mappings, and default button function assignments are defined in `src/config.h`:
+1. Copy `src/config_example.h` to `src/config.h`:
    ```bash
    cp src/config_example.h src/config.h
    ```
-2. Fill in your Hotspot SSID, password, and Telegram Bot token in `src/config.h`.
-3. Note: `config.h` is gitignored. Never commit real credentials!
+2. Fill in your Hotspot SSID, password, Telegram credentials, and customize button pins / assignments if desired (`DEFAULT_BTN_WIFI 2`, `DEFAULT_BTN_SYNC 1`, etc.).
+3. Note: `src/config.h` is gitignored. Never commit real credentials!
 
 ### 2. Runtime Settings (`config.json`)
-The firmware reads user preferences from `/config.json` on the root of the Micro SD card:
+The firmware also reads optional runtime preferences from `/config.json` on the root of the Micro SD card (which will override compile-time defaults if present):
 ```json
 {
   "bluetooth": { "stream": true },
   "logging": { "frequency_hz": 10, "timezone_offset": 8.0 },
   "telegram": { "send_log": true },
-  "homelab": { "host": "192.168.1.100", "port": 3000 },
-  "buttons": { "start_stop": 4, "rate": 3, "sync": 1 }
+  "buttons": { "start_stop": 4, "rate": 3, "sync": 1, "wifi": 2 }
 }
 ```
 *A master template is provided in the repository root: `config_example.json`.*
@@ -93,9 +94,11 @@ pio device monitor
 ## Connecting to the Logger
 
 * **Access Point Web UI:**
-  1. Connect your phone or laptop to the Wi-Fi network: **`R9-GPS-Logger`** (Open, No Password).
-  2. Open your browser and navigate to: **`http://192.168.4.1/`**
-  3. Start/stop logging, change GPS frequency, browse recorded files, or download logs directly.
+  1. Press **Button 2 (GPIO 27)** to turn ON the Wi-Fi Access Point (the OLED status line will show `WiFi: AP Mode`).
+  2. Connect your phone or laptop to the Wi-Fi network: **`R9-GPS-Logger`** (Open, No Password).
+  3. Open your browser and navigate to: **`http://192.168.4.1/`**
+  4. Start/stop logging, change GPS frequency, browse recorded files, or download logs directly.
+  5. Press **Button 2** again when done to turn the AP OFF and conserve battery.
 * **Bluetooth Telemetry (RaceChrono):**
   1. Pair your Android phone with Bluetooth device **`R9-GPS-Logger`**.
   2. In RaceChrono, add an external GPS receiver and select Bluetooth SPP `R9-GPS-Logger`.

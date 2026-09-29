@@ -39,17 +39,42 @@ SFE_UBLOX_GNSS myGNSS;
 
 // Forward Declarations
 void updateOLED(String customMessage = "");
+void pumpGps();
+void restoreNormalOperation(bool restoreAp = false);
+void toggleWiFiAP();
 
 WebServer server(80);
 Adafruit_NeoPixel pixels(NUMPIXELS, NEOPIXEL_PIN, NEO_GRB + NEO_KHZ800);
 // Using Software I2C because it's more robust on breadboards without pullups
 U8G2_SH1106_128X64_NONAME_F_SW_I2C u8g2(U8G2_R0, /* clock=*/ 22, /* data=*/ 21, /* reset=*/ U8X8_PIN_NONE);
 
-
+// Physical Button Pin Mappings (Configurable via config.h)
+#ifndef BUTTON_1_PIN
 #define BUTTON_1_PIN 14
+#endif
+#ifndef BUTTON_2_PIN
 #define BUTTON_2_PIN 27
+#endif
+#ifndef BUTTON_3_PIN
 #define BUTTON_3_PIN 33
+#endif
+#ifndef BUTTON_4_PIN
 #define BUTTON_4_PIN 32
+#endif
+
+// Default Button Function Assignments (Configurable via config.h)
+#ifndef DEFAULT_BTN_START_STOP
+#define DEFAULT_BTN_START_STOP 4
+#endif
+#ifndef DEFAULT_BTN_RATE
+#define DEFAULT_BTN_RATE 3
+#endif
+#ifndef DEFAULT_BTN_SYNC
+#define DEFAULT_BTN_SYNC 1
+#endif
+#ifndef DEFAULT_BTN_WIFI
+#define DEFAULT_BTN_WIFI 2
+#endif
 
 int getPinForButton(int btnIndex) {
   switch(btnIndex) {
@@ -69,12 +94,10 @@ struct AppConfig {
   float timezone_offset = 8.0;
   bool telegram_send_log = true;
   
-  String homelab_host = "180.129.49.30";
-  int homelab_port = 3000;
-  
-  int btn_start_stop = 4; // Defaults to BUTTON_4
-  int btn_rate = 3;       // Defaults to BUTTON_3
-  int btn_sync = 1;       // Defaults to BUTTON_1
+  int btn_start_stop = DEFAULT_BTN_START_STOP;
+  int btn_rate = DEFAULT_BTN_RATE;
+  int btn_sync = DEFAULT_BTN_SYNC;
+  int btn_wifi = DEFAULT_BTN_WIFI;
 };
 AppConfig appConfig;
 
@@ -86,11 +109,10 @@ void saveConfig() {
     doc["logging"]["frequency_hz"] = appConfig.log_frequency_hz;
     doc["logging"]["timezone_offset"] = appConfig.timezone_offset;
     doc["telegram"]["send_log"] = appConfig.telegram_send_log;
-    doc["homelab"]["host"] = appConfig.homelab_host;
-    doc["homelab"]["port"] = appConfig.homelab_port;
     doc["buttons"]["start_stop"] = appConfig.btn_start_stop;
     doc["buttons"]["rate"] = appConfig.btn_rate;
     doc["buttons"]["sync"] = appConfig.btn_sync;
+    doc["buttons"]["wifi"] = appConfig.btn_wifi;
     serializeJson(doc, f);
     f.close();
   }
@@ -107,16 +129,12 @@ void loadConfig() {
         appConfig.log_frequency_hz = doc["logging"]["frequency_hz"] | 10;
         appConfig.timezone_offset = doc["logging"]["timezone_offset"] | 8.0;
         appConfig.telegram_send_log = doc["telegram"]["send_log"] | true;
-        
-        if (doc.containsKey("homelab")) {
-          appConfig.homelab_host = doc["homelab"]["host"] | "180.129.49.30";
-          appConfig.homelab_port = doc["homelab"]["port"] | 3000;
-        }
 
         if (doc.containsKey("buttons")) {
-          appConfig.btn_start_stop = doc["buttons"]["start_stop"] | 4;
-          appConfig.btn_rate = doc["buttons"]["rate"] | 3;
-          appConfig.btn_sync = doc["buttons"]["sync"] | 1;
+          appConfig.btn_start_stop = doc["buttons"]["start_stop"] | DEFAULT_BTN_START_STOP;
+          appConfig.btn_rate = doc["buttons"]["rate"] | DEFAULT_BTN_RATE;
+          appConfig.btn_sync = doc["buttons"]["sync"] | DEFAULT_BTN_SYNC;
+          appConfig.btn_wifi = doc["buttons"]["wifi"] | DEFAULT_BTN_WIFI;
         }
       }
       f.close();
@@ -131,7 +149,8 @@ RTC_NOINIT_ATTR uint32_t syncMagic;
 RTC_NOINIT_ATTR bool bootIntoSync;
 RTC_NOINIT_ATTR char rtcStatusMsg[32];
 String persistentStatus = "";
-String wifiStatusStr = "WiFi: AP Mode";
+bool isApActive = false;
+String wifiStatusStr = "WiFi: OFF";
 unsigned long lastDebugTime = 0;
 bool isLogging = false;
 int currentGpsRate = 10; // Overridden by config
@@ -152,10 +171,12 @@ bool lastButtonState = HIGH;
 bool lastSyncButtonState = HIGH;
 bool lastExtButtonState = HIGH;
 bool lastRateButtonState = HIGH;
+bool lastWifiButtonState = HIGH;
 unsigned long lastDebounceTime = 0;
 unsigned long lastSyncDebounceTime = 0;
 unsigned long lastExtDebounceTime = 0;
 unsigned long lastRateDebounceTime = 0;
+unsigned long lastWifiDebounceTime = 0;
 unsigned long debounceDelay = 50;
 
 // LED Blinking state
@@ -203,17 +224,16 @@ bool uploadSingleFile(String filename) {
   Serial.print(F("Uploading to Homelab via ESP-IDF HTTPClient: "));
   Serial.println(filename);
   
-  updateOLEDSyncProgress(filename, 50); // Set to 50% just to show it's working (HTTPClient is blocking)
+  updateOLEDSyncProgress(filename, 50);
 
   HTTPClient http;
   String url = "http://" + WiFi.gatewayIP().toString() + ":8000/api/sessions/upload-raw?filename=" + filename.substring(1);
   Serial.println("Uploading to Android: " + url);
   
   http.begin(url);
-  http.setTimeout(60000); // 60 second TCP timeout (max uint16_t is 65535)
+  http.setTimeout(60000); // 60 second TCP timeout
   
   // NATIVE ESP-IDF STREAMING: This pushes the file directly from the SD card into the LWIP network stack
-  // using Espressif's proprietary optimized C buffer arrays.
   int httpCode = http.sendRequest("POST", &f, f.size());
   
   updateOLEDSyncProgress(filename, 100);
@@ -234,10 +254,38 @@ bool uploadSingleFile(String filename) {
   return success;
 }
 
+void toggleWiFiAP() {
+  if (isApActive) {
+    Serial.println(F("Turning Wi-Fi AP OFF..."));
+    server.stop();
+    WiFi.softAPdisconnect(true);
+    WiFi.mode(WIFI_OFF);
+    isApActive = false;
+    wifiStatusStr = "WiFi: OFF";
+    // Quick flash Yellow twice
+    for(int i=0; i<2; i++){ setNeoPixel(255, 100, 0); delay(80); setNeoPixel(0, 0, 0); delay(80); }
+  } else {
+    Serial.println(F("Turning Wi-Fi AP ON..."));
+    WiFi.mode(WIFI_AP);
+    WiFi.softAP("R9-GPS-Logger");
+    server.begin();
+    isApActive = true;
+    wifiStatusStr = "WiFi: AP Mode";
+    IPAddress IP = WiFi.softAPIP();
+    Serial.print(F("AP IP address: "));
+    Serial.println(IP);
+    // Quick flash Cyan twice
+    for(int i=0; i<2; i++){ setNeoPixel(0, 255, 255); delay(80); setNeoPixel(0, 0, 0); delay(80); }
+  }
+}
+
 void sendTelegramMessage(String text) {
+  if (!appConfig.telegram_send_log || String(TELEGRAM_BOT_TOKEN).indexOf("<") != -1) {
+    return;
+  }
   WiFiClientSecure client;
   client.setInsecure();
-  client.setTimeout(30);
+  client.setTimeout(10);
   if (client.connect("api.telegram.org", 443)) {
     String payload = "{\"chat_id\":\"" + String(TELEGRAM_CHAT_ID) + "\",\"text\":\"" + text + "\"}";
     client.println("POST /bot" + String(TELEGRAM_BOT_TOKEN) + "/sendMessage HTTP/1.1");
@@ -249,8 +297,9 @@ void sendTelegramMessage(String text) {
     client.println();
     client.print(payload);
     
-    // Clear buffer
-    while(client.connected()) {
+    // Clear buffer with timeout guard
+    unsigned long waitStart = millis();
+    while(client.connected() && millis() - waitStart < 3000) {
        if(client.available()) { client.read(); }
        else { delay(10); }
     }
@@ -261,30 +310,30 @@ void sendTelegramMessage(String text) {
 void syncAllLogs() {
   updateOLED("SYNC: Connect WiFi...");
 
-  // Safely kill WiFi first to ensure Coexistence is totally disabled
-  WiFi.disconnect(true, true);
-  WiFi.mode(WIFI_OFF);
-  delay(500);
-
-  Serial.println(F("Temporarily turning off Bluetooth to free memory..."));
+  // Temporarily turn off Bluetooth to free memory
+  if (SerialBT.hasClient()) {
+    Serial.println(F("Temporarily turning off Bluetooth to free memory..."));
+  }
   SerialBT.end();
-  btStop(); // CRITICAL: Physically shut down the Bluetooth silicon. SerialBT.end() alone leaves Coexistence active, destroying Wi-Fi speed!
-  delay(200);
-  
+  btStop();
+
   Serial.println(F("Attempting to connect to Hotspot for SYNC..."));
-  WiFi.mode(WIFI_STA); // Use pure STA mode (disables AP) so the radio doesn't have to hop channels!
-  WiFi.setSleep(false); // CRITICAL: Disable Modem Sleep to prevent the radio from sleeping during bulk transfers, which massively degrades speed!
+  WiFi.mode(WIFI_STA);
   
-  // CRITICAL HARDWARE FIX: If the USB cable or port is weak, the ESP32 draws 500mA during Wi-Fi TX.
-  // This causes invisible voltage brownouts that force the radio to silently drop 95% of packets.
-  // Lowering TX power completely stabilizes the power rail, multiplying throughput by 10x on weak cables.
-  WiFi.setTxPower(WIFI_POWER_8_5dBm); 
+  // Wait for STA driver to start, then set TX power limit (prevents brownout on weak power rails)
+  for (int attempt = 0; attempt < 25; attempt++) {
+    if (WiFi.setTxPower(WIFI_POWER_8_5dBm) == ESP_OK) {
+      Serial.println(F("Wi-Fi TX power limited to 8.5dBm."));
+      break;
+    }
+    delay(20);
+  }
   
   WiFi.begin(HOTSPOT_SSID, HOTSPOT_PASSWORD);
   
   unsigned long startAttempt = millis();
-  while (WiFi.status() != WL_CONNECTED && millis() - startAttempt < 8000) {
-    delay(500);
+  while (WiFi.status() != WL_CONNECTED && millis() - startAttempt < 10000) {
+    delay(250);
     Serial.print(".");
   }
   Serial.println();
@@ -294,14 +343,15 @@ void syncAllLogs() {
     updateOLED("SYNC: WiFi Failed");
     Serial.println(F("Not connected to Hotspot. Skipping SYNC."));
     
-    // Safely restore BT
-    WiFi.disconnect(true, true);
-    WiFi.mode(WIFI_OFF);
-    delay(100);
-    
     for(int i=0; i<3; i++){ setNeoPixel(255, 255, 0); delay(200); setNeoPixel(0, 0, 0); delay(200); }
     delay(2000);
+    
+    // Safely restore BT/AP by restarting cleanly
+    WiFi.disconnect(true, true);
+    WiFi.mode(WIFI_OFF);
+    delay(500);
     ESP.restart();
+    return;
   }
 
   updateOLED("SYNC: Connected!");
@@ -365,19 +415,19 @@ void syncAllLogs() {
         if (success) {
           String newName = fname;
           newName.replace(".txt", "_SYNCED.txt");
-          SD.rename(fname, newName);
-          Serial.println("Success! Renamed to: " + newName);
-          for(int i=0; i<3; i++){ setNeoPixel(0, 255, 0); delay(200); setNeoPixel(0, 0, 0); delay(200); }
-          setNeoPixel(255, 0, 255); // back to purple for next
+          if (SD.rename(fname, newName)) {
+            Serial.println("Success! Renamed to: " + newName);
+            // 3 Quick flashes Green
+            for(int i=0; i<3; i++){ setNeoPixel(0, 255, 0); delay(100); setNeoPixel(0, 0, 0); delay(100); }
+          } else {
+            Serial.println("Error: Failed to rename file: " + fname);
+          }
         } else {
-          anyFailed = true;
-          setPersistentStatus("Sync Failed (API)");
-          updateOLED("SYNC: Failed file!");
           Serial.println("Upload failed for: " + fname);
-          for(int i=0; i<3; i++){ setNeoPixel(255, 0, 0); delay(200); setNeoPixel(0, 0, 0); delay(200); }
-          setNeoPixel(255, 0, 255);
-          delay(2000); // Give user a moment to see the failure on screen
-          break; // Stop syncing further files if one fails
+          anyFailed = true;
+          // 3 Quick flashes Red
+          for(int i=0; i<3; i++){ setNeoPixel(255, 0, 0); delay(100); setNeoPixel(0, 0, 0); delay(100); }
+          setPersistentStatus("Sync Failed (API)");
         }
       }
       file = root.openNextFile();
@@ -531,8 +581,6 @@ void handleGetSettings() {
   doc["logging"]["frequency_hz"] = appConfig.log_frequency_hz;
   doc["logging"]["timezone_offset"] = appConfig.timezone_offset;
   doc["telegram"]["send_log"] = appConfig.telegram_send_log;
-  doc["homelab"]["host"] = appConfig.homelab_host;
-  doc["homelab"]["port"] = appConfig.homelab_port;
   String json;
   serializeJson(doc, json);
   unsigned long start = millis();
@@ -565,10 +613,6 @@ void handlePostSettings() {
       }
       if (doc["telegram"].containsKey("send_log")) {
         appConfig.telegram_send_log = doc["telegram"]["send_log"];
-      }
-      if (doc.containsKey("homelab")) {
-        if (doc["homelab"].containsKey("host")) appConfig.homelab_host = doc["homelab"]["host"].as<String>();
-        if (doc["homelab"].containsKey("port")) appConfig.homelab_port = doc["homelab"]["port"].as<int>();
       }
       saveConfig();
       server.sendHeader("Connection", "close");
@@ -643,14 +687,6 @@ void handleDownload() {
     if (downloadFile) {
       server.sendHeader("Content-Disposition", "attachment; filename=\"" + filename.substring(1) + "\"");
       
-      // Temporarily disable Bluetooth to fix Wi-Fi Coexistence bottleneck
-      bool btWasEnabled = false;
-      if (SerialBT.hasClient() || appConfig.bt_stream) {
-          btWasEnabled = true;
-          Serial.println(F("Disabling BT temporarily for max WiFi download speed..."));
-          SerialBT.end(); 
-      }
-      
       // Setting Content-Length disables chunked transfer encoding (huge speedup)
       server.setContentLength(downloadFile.size());
       
@@ -660,12 +696,6 @@ void handleDownload() {
       Serial.println(sent);
       
       downloadFile.close();
-      
-      // Restore BT
-      if (btWasEnabled) {
-          Serial.println(F("Re-enabling BT..."));
-          SerialBT.begin("R9-GPS-Logger");
-      }
       return;
     }
   }
@@ -720,9 +750,11 @@ void updateOLED(String customMessage) {
   int p1 = getPinForButton(appConfig.btn_start_stop);
   int p2 = getPinForButton(appConfig.btn_rate);
   int p3 = getPinForButton(appConfig.btn_sync);
+  int p4 = getPinForButton(appConfig.btn_wifi);
   if (p1 >= 0 && digitalRead(p1) == LOW) anyPressed = true;
   if (p2 >= 0 && digitalRead(p2) == LOW) anyPressed = true;
   if (p3 >= 0 && digitalRead(p3) == LOW) anyPressed = true;
+  if (p4 >= 0 && digitalRead(p4) == LOW) anyPressed = true;
   
   if (anyPressed) {
     u8g2.drawDisc(120, 6, 4); // Top right corner dot
@@ -768,6 +800,7 @@ void setup() {
 
   Serial.begin(115200);
   Serial.println(F("Starting GPS Logger (Milestone 5)..."));
+  Serial.printf("Reset reason: %d\n", (int)esp_reset_reason());
 
   // Initialize SD with 20MHz SPI (default is 4MHz) for maximum read speed
   if (!SD.begin(5, SPI, 20000000)) {
@@ -779,11 +812,12 @@ void setup() {
   }
   
   // ALWAYS initialize pins so they don't float and trigger false button presses
-    auto initPin = [](int p) { if(p >= 0) pinMode(p, INPUT_PULLUP); };
-    initPin(getPinForButton(appConfig.btn_start_stop));
-    initPin(getPinForButton(appConfig.btn_rate));
-    initPin(getPinForButton(appConfig.btn_sync));
-  
+  auto initPin = [](int p) { if(p >= 0) pinMode(p, INPUT_PULLUP); };
+  initPin(getPinForButton(appConfig.btn_start_stop));
+  initPin(getPinForButton(appConfig.btn_rate));
+  initPin(getPinForButton(appConfig.btn_sync));
+  initPin(getPinForButton(appConfig.btn_wifi));
+
   if (bootIntoSync) {
     bootIntoSync = false;
     Serial.println("Booted into SYNC mode. Heap is totally clean!");
@@ -791,7 +825,7 @@ void setup() {
   }
 
   // GPS Setup
-  gpsSerial.setRxBufferSize(4096); // Increased from 1024 to prevent overflow during SD card write stalls
+  gpsSerial.setRxBufferSize(8192); // Increased to 8KB to buffer ~13s of 10Hz NMEA during WiFi file uploads
   gpsSerial.begin(9600, SERIAL_8N1, RXD2, TXD2);
   
   if (myGNSS.begin(gpsSerial)) {
@@ -817,12 +851,11 @@ void setup() {
     Serial.println(F("Bluetooth init error"));
   }
 
-  // WiFi Setup (Access Point)
-  WiFi.mode(WIFI_AP);
-  WiFi.softAP("R9-GPS-Logger");
-  IPAddress IP = WiFi.softAPIP();
-  Serial.print(F("AP IP address: "));
-  Serial.println(IP);
+  // WiFi Setup: AP is OFF by default to eliminate RF coexistence and save battery
+  WiFi.mode(WIFI_OFF);
+  isApActive = false;
+  wifiStatusStr = "WiFi: OFF";
+  Serial.println(F("Wi-Fi AP is OFF by default. Press Button 2 (GPIO 27) to toggle AP on/off."));
 
   // Web Server Routing
   server.on("/", handleRoot);
@@ -835,9 +868,9 @@ void setup() {
   server.on("/api/files", handleGetFiles);
   server.on("/api/delete", HTTP_POST, handleDeleteFile);
   server.on("/api/download", HTTP_GET, handleDownload);
-  server.begin();
+  // server.begin() will be called when user toggles AP ON!
   
-  if (!splashActive && !bootIntoSync) {
+  if (!splashActive) {
     updateOLED();
   }
   
@@ -853,7 +886,9 @@ void setup() {
 // ---------------------------------------------------------
 void loop() {
   bool forceOledUpdate = false;
-  server.handleClient();
+  if (isApActive) {
+    server.handleClient();
+  }
 
   // 1. Handle BOOT Button (Toggle Start/Stop)
   int reading = digitalRead(BOOT_BUTTON);
@@ -953,6 +988,24 @@ void loop() {
   }
   lastSyncButtonState = syncReading;
 
+  // 1e. Handle Wi-Fi AP Toggle Button
+  int wifiPin = getPinForButton(appConfig.btn_wifi);
+  int wifiReading = wifiPin >= 0 ? digitalRead(wifiPin) : HIGH;
+  if (wifiReading != lastWifiButtonState) {
+    lastWifiDebounceTime = millis();
+  }
+  if ((millis() - lastWifiDebounceTime) > debounceDelay) {
+    static int wifiButtonState = HIGH;
+    if (wifiReading != wifiButtonState) {
+      wifiButtonState = wifiReading;
+      forceOledUpdate = true;
+      if (wifiButtonState == LOW) { // Button was just pressed
+        toggleWiFiAP();
+      }
+    }
+  }
+  lastWifiButtonState = wifiReading;
+
   if (forceOledUpdate) {
     splashActive = false;
     updateOLED();
@@ -1046,8 +1099,10 @@ void loop() {
     Serial.print(F(" | WiFi: "));
     if (WiFi.status() == WL_CONNECTED) {
       Serial.println(WiFi.localIP());
+    } else if (isApActive) {
+      Serial.println(WiFi.softAPIP());
     } else {
-      Serial.println("AP Only");
+      Serial.println("OFF");
     }
     
     lastDebugTime = millis();

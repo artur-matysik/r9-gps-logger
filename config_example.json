@@ -9,13 +9,10 @@
   "telegram": {
     "send_log": true
   },
-  "homelab": {
-    "host": "<YOUR_HOMELAB_IP>",
-    "port": 3000
-  },
   "buttons": {
     "start_stop": 4,
     "rate": 3,
-    "sync": 1
+    "sync": 1,
+    "wifi": 2
   }
 }
