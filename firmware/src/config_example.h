@@ -4,7 +4,7 @@
 // User Configuration Template
 // 
 // INSTRUCTIONS:
-// 1. Copy this file to "src/config.h" (or "config.h" depending on include path).
+// 1. Copy this file to "src/config.h".
 // 2. Replace the placeholder values with your real credentials.
 // 3. IMPORTANT: "config.h" is gitignored. NEVER commit real credentials to Git!
 // ==========================================

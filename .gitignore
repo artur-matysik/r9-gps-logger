@@ -60,9 +60,10 @@ track-logs/
 # ==========================================
 # IDE & System Files
 # ==========================================
-.vscode/*
-!.vscode/extensions.json
+.vscode/
+**/.vscode/
 .idea/
+**/.idea/
 *.code-workspace
 .DS_Store
 Thumbs.db
