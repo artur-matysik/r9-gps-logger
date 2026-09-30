@@ -7,6 +7,8 @@ export interface TrackPoint {
   lng: number;
   speedKmH: number;
   altitude?: number;
+  heading?: number;
+  satellites?: number;
 }
 
 export function parseTelemetryFile(filePath: string, originalFilename: string): Promise<TrackPoint[]> {
@@ -67,6 +69,8 @@ function parseCsvLog(text: string): TrackPoint[] {
     const lonKey = keys.find(k => k.toLowerCase().includes('lon') || k.toLowerCase().includes('lng'));
     const speedKey = keys.find(k => k.toLowerCase().includes('speed') || k.toLowerCase().includes('vel'));
     const altKey = keys.find(k => k.toLowerCase().includes('alt') || k.toLowerCase().includes('height'));
+    const headKey = keys.find(k => k.toLowerCase().includes('heading') || k.toLowerCase().includes('bearing'));
+    const satsKey = keys.find(k => k.toLowerCase().includes('sat'));
 
     if (latKey && lonKey && speedKey && timeKey) {
       const lat = parseFloat(row[latKey]);
@@ -94,7 +98,9 @@ function parseCsvLog(text: string): TrackPoint[] {
           lat,
           lng,
           speedKmH,
-          altitude: altKey ? parseFloat(row[altKey]) : undefined
+          altitude: altKey && !isNaN(parseFloat(row[altKey])) ? parseFloat(row[altKey]) : undefined,
+          heading: headKey && !isNaN(parseFloat(row[headKey])) ? parseFloat(row[headKey]) : undefined,
+          satellites: satsKey && !isNaN(parseInt(row[satsKey], 10)) ? parseInt(row[satsKey], 10) : undefined
         });
       }
     }
@@ -127,37 +133,85 @@ function parseTime(timeStr: string, dateStr: string): Date | null {
   return new Date(Date.UTC(year, month, day, hours, minutes, seconds, milliseconds));
 }
 
+function verifyNmeaChecksum(line: string): boolean {
+  const starIdx = line.indexOf('*');
+  if (starIdx === -1 || starIdx + 3 > line.length) return true;
+  const startIdx = line.startsWith('$') ? 1 : 0;
+  const body = line.substring(startIdx, starIdx);
+  const expected = line.substring(starIdx + 1, starIdx + 3);
+  let sum = 0;
+  for (let i = 0; i < body.length; i++) sum ^= body.charCodeAt(i);
+  return sum.toString(16).toUpperCase().padStart(2, '0') === expected.toUpperCase();
+}
+
 function parseNmeaLog(rawText: string): TrackPoint[] {
   const lines = rawText.split('\n');
   const points: TrackPoint[] = [];
   let currentPoint: Partial<TrackPoint> = {};
   let lastTimeStr = '';
+  let lastTimestamp = 0;
+  let sessionBaseYear: number | null = null;
 
   for (const line of lines) {
     const trimmed = line.trim();
     if (!trimmed.startsWith('$')) continue;
+    if (!verifyNmeaChecksum(trimmed)) continue;
+
     const parts = trimmed.split(',');
     const messageId = parts[0];
 
     if (messageId === '$GPRMC' || messageId === '$GNRMC') {
+      // Valid RMC sentences contain between 11 and 15 comma fields
+      if (parts.length < 11 || parts.length > 15) continue;
       if (parts[2] !== 'A') continue;
       const timeStr = parts[1];
       const dateStr = parts[9];
       const parsedTime = parseTime(timeStr, dateStr);
+      if (!parsedTime || isNaN(parsedTime.getTime())) continue;
+
+      const ptYear = parsedTime.getUTCFullYear();
+      if (sessionBaseYear === null) {
+        sessionBaseYear = ptYear;
+      } else if (Math.abs(ptYear - sessionBaseYear) > 1) {
+        // Discard corrupt spliced dates that jump years
+        continue;
+      }
+
+      const t = parsedTime.getTime();
+      if (lastTimestamp > 0 && t < lastTimestamp - 5000) {
+        // Discard points jumping backwards in time
+        continue;
+      }
+
       const lat = parseCoordinate(parts[3], parts[4]);
       const lng = parseCoordinate(parts[5], parts[6]);
       const speedKmH = parseFloat(parts[7]) * 1.852; 
+      const heading = parts[8] ? parseFloat(parts[8]) : undefined;
 
-      if (parsedTime && !isNaN(parsedTime.getTime()) && lat !== null && !isNaN(lat) && lng !== null && !isNaN(lng) && !isNaN(speedKmH)) {
-        currentPoint = { time: parsedTime.toISOString(), lat, lng, speedKmH };
+      if (lat !== null && !isNaN(lat) && lng !== null && !isNaN(lng) && !isNaN(speedKmH)) {
+        currentPoint = { 
+          time: parsedTime.toISOString(), 
+          lat, 
+          lng, 
+          speedKmH,
+          heading: (heading !== undefined && !isNaN(heading)) ? heading : undefined
+        };
         lastTimeStr = timeStr;
+        lastTimestamp = t;
         points.push(currentPoint as TrackPoint);
       }
     } else if (messageId === '$GPGGA' || messageId === '$GNGGA') {
+      if (parts.length < 10 || parts.length > 16) continue;
       const timeStr = parts[1];
       if (timeStr === lastTimeStr && points.length > 0) {
+        const satsStr = parts[7];
         const altStr = parts[9];
-        if (altStr) points[points.length - 1].altitude = parseFloat(altStr);
+        if (satsStr && !isNaN(parseInt(satsStr, 10))) {
+          points[points.length - 1].satellites = parseInt(satsStr, 10);
+        }
+        if (altStr && !isNaN(parseFloat(altStr))) {
+          points[points.length - 1].altitude = parseFloat(altStr);
+        }
       }
     }
   }
@@ -201,6 +255,8 @@ function parseVboLog(text: string): TrackPoint[] {
       const lonStr = row['lon'] || row['long'] || row['longitude'] || row['lng'];
       const speedStr = row['velocity'] || row['velocity kmh'] || row['speed'];
       const altStr = row['height'] || row['alt'] || row['altitude'];
+      const headStr = row['heading'] || row['head'];
+      const satsStr = row['sats'] || row['satellites'];
 
       if (timeStr && latStr && lonStr && speedStr) {
          let lat = parseFloat(latStr) / 60.0;
@@ -222,7 +278,9 @@ function parseVboLog(text: string): TrackPoint[] {
            lat,
            lng,
            speedKmH,
-           altitude: altStr ? parseFloat(altStr) : undefined
+           altitude: altStr && !isNaN(parseFloat(altStr)) ? parseFloat(altStr) : undefined,
+           heading: headStr && !isNaN(parseFloat(headStr)) ? parseFloat(headStr) : undefined,
+           satellites: satsStr && !isNaN(parseInt(satsStr, 10)) ? parseInt(satsStr, 10) : undefined
          });
       }
     }

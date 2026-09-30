@@ -1,20 +1,27 @@
 import express from 'express';
 import cors from 'cors';
+import compression from 'compression';
 import path from 'path';
 import fs from 'fs';
 import multer from 'multer';
-import chokidar from 'chokidar';
+import { parseTelemetryFile, TrackPoint } from './parser';
+import { generateVboContent } from './vboWriter';
 
 const app = express();
 const PORT = process.env.PORT || 3000;
 const DATA_DIR = path.join(__dirname, '../../data');
 const SESSIONS_DIR = path.join(DATA_DIR, 'sessions');
+const RAW_DIR = path.join(SESSIONS_DIR, 'raw');
+const VBO_DIR = path.join(SESSIONS_DIR, 'vbo');
+const PARSED_DIR = path.join(SESSIONS_DIR, 'parsed');
 
 // Ensure directories exist
-if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
-if (!fs.existsSync(SESSIONS_DIR)) fs.mkdirSync(SESSIONS_DIR, { recursive: true });
+[DATA_DIR, SESSIONS_DIR, RAW_DIR, VBO_DIR, PARSED_DIR].forEach(dir => {
+  if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+});
 
 app.use(cors());
+app.use(compression());
 app.use(express.json());
 
 // Helper to read/write JSON
@@ -24,12 +31,89 @@ const readJson = (file: string, defaultData: any = {}) => {
     fs.writeFileSync(p, JSON.stringify(defaultData, null, 2));
     return defaultData;
   }
-  return JSON.parse(fs.readFileSync(p, 'utf-8'));
+  try {
+    return JSON.parse(fs.readFileSync(p, 'utf-8'));
+  } catch (err) {
+    console.error(`Error parsing ${file}:`, err);
+    return defaultData;
+  }
 };
 
 const writeJson = (file: string, data: any) => {
   fs.writeFileSync(path.join(DATA_DIR, file), JSON.stringify(data, null, 2));
 };
+
+// Path helpers
+const getRawFilePath = (id: string): string => {
+  const inRaw = path.join(RAW_DIR, id);
+  if (fs.existsSync(inRaw)) return inRaw;
+  const inRoot = path.join(SESSIONS_DIR, id);
+  if (fs.existsSync(inRoot)) return inRoot;
+  return inRaw;
+};
+
+const getVboFilePath = (id: string): string => {
+  const baseName = path.parse(id).name;
+  return path.join(VBO_DIR, `${baseName}.vbo`);
+};
+
+const getParsedFilePath = (id: string): string => {
+  const baseName = path.parse(id).name;
+  return path.join(PARSED_DIR, `${baseName}.json`);
+};
+
+// Distance calculation helper
+const calculateDistance = (points: TrackPoint[]): number => {
+  let total = 0;
+  const R = 6371e3; // meters
+  for (let i = 1; i < points.length; i++) {
+    const p1 = points[i - 1], p2 = points[i];
+    const phi1 = p1.lat * Math.PI / 180, phi2 = p2.lat * Math.PI / 180;
+    const dPhi = (p2.lat - p1.lat) * Math.PI / 180;
+    const dLambda = (p2.lng - p1.lng) * Math.PI / 180;
+    const a = Math.sin(dPhi / 2) * Math.sin(dPhi / 2) +
+              Math.cos(phi1) * Math.cos(phi2) *
+              Math.sin(dLambda / 2) * Math.sin(dLambda / 2);
+    const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+    total += R * c;
+  }
+  return Math.round(total);
+};
+
+// Ensure session has pre-parsed JSON and standardized VBO artifacts generated
+async function ensureSessionArtifacts(sessionId: string, sessionMeta?: any): Promise<TrackPoint[]> {
+  const parsedPath = getParsedFilePath(sessionId);
+  if (fs.existsSync(parsedPath)) {
+    try {
+      const content = fs.readFileSync(parsedPath, 'utf-8');
+      return JSON.parse(content);
+    } catch (e) {
+      console.warn(`Failed reading cached parsed JSON for ${sessionId}, re-parsing...`);
+    }
+  }
+
+  const rawPath = getRawFilePath(sessionId);
+  if (!fs.existsSync(rawPath)) {
+    throw new Error(`Raw telemetry file not found for session ${sessionId}`);
+  }
+
+  const points = await parseTelemetryFile(rawPath, sessionMeta?.original_filename || sessionId);
+  if (points.length > 0) {
+    fs.writeFileSync(parsedPath, JSON.stringify(points));
+
+    const vboPath = getVboFilePath(sessionId);
+    if (!fs.existsSync(vboPath)) {
+      const vboContent = generateVboContent(points, {
+        rider_name: sessionMeta?.rider_name,
+        bike_name: sessionMeta?.bike_name,
+        track_name: sessionMeta?.track_name,
+        original_filename: sessionMeta?.original_filename || sessionId,
+      });
+      fs.writeFileSync(vboPath, vboContent, 'utf-8');
+    }
+  }
+  return points;
+}
 
 // Config Endpoints
 app.get('/api/config', (req, res) => {
@@ -54,9 +138,10 @@ app.put('/api/tracks', (req, res) => {
 
 // Sessions Endpoints
 const storage = multer.diskStorage({
-  destination: (req, file, cb) => cb(null, SESSIONS_DIR),
+  destination: (req, file, cb) => cb(null, RAW_DIR),
   filename: (req, file, cb) => cb(null, Date.now() + '-' + file.originalname)
 });
+
 const upload = multer({ 
   storage,
   fileFilter: (req, file, cb) => {
@@ -70,21 +155,18 @@ const upload = multer({
   }
 });
 
-import { parseTelemetryFile } from './parser';
-
 app.post('/api/sessions/upload', upload.single('file'), async (req, res) => {
   if (!req.file) return res.status(400).json({ error: 'No file uploaded' });
 
   try {
     const points = await parseTelemetryFile(req.file.path, req.file.originalname);
     if (points.length === 0) {
-      fs.unlinkSync(req.file.path);
+      if (fs.existsSync(req.file.path)) fs.unlinkSync(req.file.path);
       return res.status(400).json({ error: 'No valid GPS points found in file' });
     }
 
     const start_time = points[0].time;
     const end_time = points[points.length - 1].time;
-    const duration = new Date(end_time).getTime() - new Date(start_time).getTime();
 
     const sessions = readJson('sessions.json', []);
     
@@ -96,12 +178,11 @@ app.post('/api/sessions/upload', upload.single('file'), async (req, res) => {
       const duplicate = sessions.find((s: any) => {
         const sStartMs = new Date(s.start_time).getTime();
         const sEndMs = new Date(s.end_time).getTime();
-        // Allow up to 10 seconds difference in start/stop times for different formats
         return Math.abs(sStartMs - startMs) <= 10000 && Math.abs(sEndMs - endMs) <= 10000;
       });
       
       if (duplicate) {
-        fs.unlinkSync(req.file.path);
+        if (fs.existsSync(req.file.path)) fs.unlinkSync(req.file.path);
         return res.status(409).json({ 
           error: 'Duplicate session', 
           existingSession: duplicate 
@@ -109,27 +190,27 @@ app.post('/api/sessions/upload', upload.single('file'), async (req, res) => {
       }
     }
 
-    // Calculate total distance
-    let total_distance = 0;
-    const R = 6371e3; // metres
-    for (let i = 1; i < points.length; i++) {
-      const p1 = points[i - 1], p2 = points[i];
-      const phi1 = p1.lat * Math.PI/180, phi2 = p2.lat * Math.PI/180;
-      const dPhi = (p2.lat - p1.lat) * Math.PI/180;
-      const dLambda = (p2.lng - p1.lng) * Math.PI/180;
-      const a = Math.sin(dPhi/2) * Math.sin(dPhi/2) +
-                Math.cos(phi1) * Math.cos(phi2) *
-                Math.sin(dLambda/2) * Math.sin(dLambda/2);
-      const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1-a));
-      total_distance += R * c;
-    }
+    const total_distance = calculateDistance(points);
+
+    // Save standardized VBO and lean JSON artifacts
+    const vboPath = getVboFilePath(req.file.filename);
+    const parsedPath = getParsedFilePath(req.file.filename);
+
+    const vboContent = generateVboContent(points, {
+      rider_name: req.body.rider_name || null,
+      bike_name: req.body.bike_name || null,
+      track_name: req.body.track_name || null,
+      original_filename: req.file.originalname,
+    });
+    fs.writeFileSync(vboPath, vboContent, 'utf-8');
+    fs.writeFileSync(parsedPath, JSON.stringify(points));
 
     const newSession = {
       id: req.file.filename,
       original_filename: req.file.originalname,
       start_time: start_time,
       end_time: end_time,
-      total_distance: Math.round(total_distance),
+      total_distance,
       track_name: req.body.track_name || null,
       rider_name: req.body.rider_name || null,
       bike_name: req.body.bike_name || null,
@@ -144,18 +225,18 @@ app.post('/api/sessions/upload', upload.single('file'), async (req, res) => {
 
     res.json(newSession);
   } catch (err: any) {
-    fs.unlinkSync(req.file.path);
-    res.status(500).json({ error: 'Failed to parse telemetry file: ' + err.message });
+    if (req.file && fs.existsSync(req.file.path)) fs.unlinkSync(req.file.path);
+    res.status(500).json({ error: 'Failed to process telemetry file: ' + err.message });
   }
 });
 
-// RAW UPLOAD ROUTE (Bypasses Multer for ESP32 HTTPClient)
+// RAW UPLOAD ROUTE (Bypasses Multer for ESP32 and Android Relay)
 app.post('/api/sessions/upload-raw', async (req, res) => {
   const filename = req.query.filename as string;
   if (!filename) return res.status(400).json({ error: 'Missing filename' });
 
   const safeFilename = Date.now() + '-' + path.basename(filename);
-  const destPath = path.join(SESSIONS_DIR, safeFilename);
+  const destPath = path.join(RAW_DIR, safeFilename);
 
   const writeStream = fs.createWriteStream(destPath);
   req.pipe(writeStream);
@@ -164,20 +245,31 @@ app.post('/api/sessions/upload-raw', async (req, res) => {
     try {
       const points = await parseTelemetryFile(destPath, filename);
       if (points.length === 0) {
-        fs.unlinkSync(destPath);
+        if (fs.existsSync(destPath)) fs.unlinkSync(destPath);
         return res.status(400).json({ error: 'No valid GPS points found in file' });
       }
 
       const sessions = readJson('sessions.json', []);
       const start_time = points[0].time;
       const end_time = points[points.length - 1].time;
+      const total_distance = calculateDistance(points);
+
+      // Generate standardized VBO and parsed JSON
+      const vboPath = getVboFilePath(safeFilename);
+      const parsedPath = getParsedFilePath(safeFilename);
+
+      const vboContent = generateVboContent(points, {
+        original_filename: filename,
+      });
+      fs.writeFileSync(vboPath, vboContent, 'utf-8');
+      fs.writeFileSync(parsedPath, JSON.stringify(points));
 
       const newSession = {
         id: safeFilename,
         original_filename: filename,
         start_time: start_time,
         end_time: end_time,
-        total_distance: 0,
+        total_distance,
         track_name: null,
         rider_name: null,
         bike_name: null,
@@ -206,6 +298,16 @@ app.get('/api/sessions', (req, res) => {
   res.json(readJson('sessions.json', []));
 });
 
+app.get('/api/sessions/:id', (req, res) => {
+  const sessions = readJson('sessions.json', []);
+  const session = sessions.find((s: any) => s.id === req.params.id);
+  if (session) {
+    res.json(session);
+  } else {
+    res.status(404).json({ error: 'Session not found' });
+  }
+});
+
 app.put('/api/sessions/:id', (req, res) => {
   const sessions = readJson('sessions.json', []);
   const index = sessions.findIndex((s: any) => s.id === req.params.id);
@@ -222,23 +324,92 @@ app.delete('/api/sessions/:id', (req, res) => {
   const sessions = readJson('sessions.json', []);
   const filtered = sessions.filter((s: any) => s.id !== req.params.id);
   writeJson('sessions.json', filtered);
-  // Also delete file
-  const filePath = path.join(SESSIONS_DIR, req.params.id);
-  if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
+
+  // Clean up all artifact files (raw, vbo, parsed)
+  const rawPath = getRawFilePath(req.params.id);
+  const vboPath = getVboFilePath(req.params.id);
+  const parsedPath = getParsedFilePath(req.params.id);
+
+  if (fs.existsSync(rawPath)) fs.unlinkSync(rawPath);
+  if (fs.existsSync(vboPath)) fs.unlinkSync(vboPath);
+  if (fs.existsSync(parsedPath)) fs.unlinkSync(parsedPath);
+
   res.json({ success: true });
 });
 
-app.get('/api/sessions/:id/data', (req, res) => {
-  // Wait, frontend expects JSON if format=json. 
-  // Let's modify frontend to fetch the raw file instead of parsing it here, or serve the file as text.
-  // Actually, I can just serve the raw file and the frontend can parse it.
-  const filePath = path.join(SESSIONS_DIR, req.params.id);
-  if (fs.existsSync(filePath)) {
-    res.sendFile(filePath);
-  } else {
-    res.status(404).json({ error: 'File not found' });
+// Telemetry Data Endpoint: Returns lean, pre-parsed JSON array for fast web-app rendering
+app.get('/api/sessions/:id/data', async (req, res) => {
+  const sessions = readJson('sessions.json', []);
+  const sessionMeta = sessions.find((s: any) => s.id === req.params.id);
+
+  try {
+    const points = await ensureSessionArtifacts(req.params.id, sessionMeta);
+    res.json(points);
+  } catch (err: any) {
+    res.status(404).json({ error: err.message || 'Session data not found' });
   }
 });
+
+// Export Endpoint: Allows downloading standardized VBO or original raw file
+app.get('/api/sessions/:id/export', async (req, res) => {
+  const format = (req.query.format as string || 'vbo').toLowerCase();
+  const sessions = readJson('sessions.json', []);
+  const sessionMeta = sessions.find((s: any) => s.id === req.params.id);
+
+  if (format === 'raw') {
+    const rawPath = getRawFilePath(req.params.id);
+    if (fs.existsSync(rawPath)) {
+      return res.download(rawPath, sessionMeta?.original_filename || req.params.id);
+    }
+    return res.status(404).json({ error: 'Raw file not found' });
+  }
+
+  // Default: VBO
+  try {
+    await ensureSessionArtifacts(req.params.id, sessionMeta);
+    const vboPath = getVboFilePath(req.params.id);
+    if (fs.existsSync(vboPath)) {
+      const baseName = path.parse(sessionMeta?.original_filename || req.params.id).name;
+      return res.download(vboPath, `${baseName}.vbo`);
+    }
+    return res.status(404).json({ error: 'VBO file not found' });
+  } catch (err: any) {
+    return res.status(500).json({ error: 'Failed to prepare VBO export: ' + err.message });
+  }
+});
+
+// Graceful Migration: Move legacy files into raw/ and generate VBO & JSON
+function runStartupMigration() {
+  try {
+    const files = fs.readdirSync(SESSIONS_DIR);
+    const sessions = readJson('sessions.json', []);
+
+    for (const file of files) {
+      const fullPath = path.join(SESSIONS_DIR, file);
+      if (fs.statSync(fullPath).isDirectory()) continue;
+
+      // Move into raw/
+      const targetRawPath = path.join(RAW_DIR, file);
+      if (!fs.existsSync(targetRawPath)) {
+        fs.renameSync(fullPath, targetRawPath);
+        console.log(`Migrated legacy file to raw/: ${file}`);
+      } else {
+        fs.unlinkSync(fullPath);
+      }
+    }
+
+    // Ensure all sessions have VBO and JSON generated
+    for (const session of sessions) {
+      ensureSessionArtifacts(session.id, session).catch(err => {
+        console.error(`Migration error for session ${session.id}:`, err);
+      });
+    }
+  } catch (err) {
+    console.error('Error during startup migration:', err);
+  }
+}
+
+runStartupMigration();
 
 app.listen(PORT, () => {
   console.log(`Backend API listening on port ${PORT}`);

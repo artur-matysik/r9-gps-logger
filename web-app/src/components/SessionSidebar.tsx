@@ -1,9 +1,9 @@
 import React, { useEffect, useState } from 'react';
-import { Calendar, ChevronDown, ChevronRight, Trash2, Edit2, X, Save, Clock, Map as MapIcon, TrendingUp, Gauge } from 'lucide-react';
+import { Calendar, ChevronDown, ChevronRight, Trash2, Edit2, X, Save, Clock, Map as MapIcon, TrendingUp, Gauge, Download } from 'lucide-react';
 import * as turf from '@turf/turf';
 import { formatLapTime } from '../utils/lapTimer';
 import type { Lap } from '../utils/lapTimer';
-import { fetchSessions, deleteSession, updateSession } from '../utils/api';
+import { fetchSessions, deleteSession, updateSession, getSessionExportUrl } from '../utils/api';
 import type { SessionMeta } from '../utils/api';
 import type { TrackPoint } from '../utils/telemetryParser';
 import { getSavedTracks } from '../utils/trackManager';
@@ -197,6 +197,7 @@ export default function SessionSidebar({
                 {/* Expanded Laps Area */}
                 {isExpanded && (
                   <div className="bg-neutral-950/50 border-t border-neutral-800/50 pb-2 flex flex-col">
+
                     {session.notes && (
                       <div className="px-4 py-3 border-b border-neutral-800/50">
                         <span className="text-xs font-semibold text-neutral-500 uppercase">Notes</span>
@@ -300,6 +301,30 @@ export default function SessionSidebar({
                   onChange={(e) => setEditNotes(e.target.value)}
                   placeholder="e.g., Tire pressures, suspension settings, weather..."
                 />
+              </div>
+
+              <div className="pt-3 border-t border-neutral-800">
+                <label className="block text-xs font-medium text-neutral-400 mb-2">Export Telemetry</label>
+                <div className="flex gap-2">
+                  <a
+                    href={getSessionExportUrl(editingSession.id, 'vbo')}
+                    download
+                    className="flex-1 flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium text-emerald-400 bg-neutral-800 hover:bg-neutral-700 hover:text-emerald-300 rounded border border-neutral-700 transition-colors"
+                    title="Download standardized Racelogic VBO format"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    Download VBO
+                  </a>
+                  <a
+                    href={getSessionExportUrl(editingSession.id, 'raw')}
+                    download
+                    className="flex-1 flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium text-neutral-300 bg-neutral-800 hover:bg-neutral-700 hover:text-white rounded border border-neutral-700 transition-colors"
+                    title="Download original raw file"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    Download Raw
+                  </a>
+                </div>
               </div>
             </div>
             <div className="p-4 border-t border-neutral-800 bg-neutral-950 flex justify-between items-center">

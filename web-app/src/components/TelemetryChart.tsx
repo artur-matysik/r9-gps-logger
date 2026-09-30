@@ -14,7 +14,15 @@ export default function TelemetryChart({ points, currentTime, onTimeScrub, onZoo
   const options = useMemo(() => {
     if (points.length === 0) return {};
 
-    const data = points.map(p => [
+    const valid = points.filter(p => p.time instanceof Date && !isNaN(p.time.getTime()) && !isNaN(p.speedKmH));
+    if (valid.length === 0) return {};
+
+    // Guard against any corrupted date timestamps (anchor to session median year)
+    const baseYear = valid[Math.floor(valid.length / 2)].time.getUTCFullYear();
+    const cleanPoints = valid.filter(p => Math.abs(p.time.getUTCFullYear() - baseYear) <= 1);
+    cleanPoints.sort((a, b) => a.time.getTime() - b.time.getTime());
+
+    const data = cleanPoints.map(p => [
       p.time.getTime(), // X-axis (time in ms)
       Math.round(p.speedKmH * 10) / 10 // Y-axis (speed in km/h)
     ]);

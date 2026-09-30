@@ -1,15 +1,20 @@
 # R9 GPS Logger — Backend API
 
-Node.js & Express REST API for persistent storage, indexing, and management of GPS track logs and session metadata.
+Node.js & Express REST API for persistent storage, telemetry standardization, and management of GPS track logs and session metadata.
 
 ---
 
 ## Features
 
-* **Multi-Format Telemetry Parsing:** Accepts `.txt` (NMEA), `.csv` (RaceBox), and `.vbo` (VBOX) files.
+* **Multi-Tier Telemetry Storage:**
+  * `data/sessions/raw/`: Original uploaded logs (`.txt`, `.csv`, `.vbo`, `.log`).
+  * `data/sessions/vbo/`: Standardized Racelogic VBOX 2.0 format (`.vbo`) compatible with Circuit Tools and external motorsport analytics.
+  * `data/sessions/parsed/`: Lean, pre-parsed JSON point arrays delivered over HTTP Gzip for sub-second web-app loading over cellular track networks.
 * **Direct Binary Uploads:** High-efficiency raw binary endpoint (`/api/sessions/upload-raw`) tailored for ESP32 and Android Relay streaming.
+* **Automatic VBO & Cache Generation:** Uploaded logs are processed once on the backend, generating both industry-standard VBO files and lean JSON representations.
 * **Duplicate Detection:** Automatic 10-second timestamp comparison to avoid importing duplicate track sessions.
 * **Equipment & Track Profiles:** Persists rider profiles, bike profiles, and start/finish line definitions.
+* **Export Endpoint:** Direct downloads of standardized `.vbo` files or original raw logs.
 
 ---
 
@@ -53,8 +58,9 @@ The container maps persistent telemetry files to the host volume at `data/`.
 | `POST` | `/api/sessions/upload-raw` | Raw streaming upload for ESP32 / Android Relay |
 | `GET` | `/api/sessions` | List all historical sessions |
 | `GET` | `/api/sessions/:id` | Get metadata for a specific session |
-| `GET` | `/api/sessions/:id/data`| Download raw telemetry data file |
+| `GET` | `/api/sessions/:id/data`| Get lean pre-parsed JSON points (compressed with Gzip) |
+| `GET` | `/api/sessions/:id/export?format=vbo\|raw` | Export standardized `.vbo` or original raw file |
 | `PUT` | `/api/sessions/:id` | Update session metadata (notes, rider, bike) |
-| `DELETE` | `/api/sessions/:id` | Delete session and associated telemetry file |
+| `DELETE` | `/api/sessions/:id` | Delete session and associated telemetry files (raw, vbo, parsed) |
 | `GET/PUT`| `/api/config` | Manage rider and bike configuration |
 | `GET/PUT`| `/api/tracks` | Manage pre-defined track start/finish lines |

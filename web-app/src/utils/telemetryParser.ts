@@ -117,37 +117,74 @@ function parseTime(timeStr: string, dateStr: string): Date | null {
   return new Date(Date.UTC(year, month, day, hours, minutes, seconds, milliseconds));
 }
 
+function verifyNmeaChecksum(line: string): boolean {
+  const starIdx = line.indexOf('*');
+  if (starIdx === -1 || starIdx + 3 > line.length) return true;
+  const startIdx = line.startsWith('$') ? 1 : 0;
+  const body = line.substring(startIdx, starIdx);
+  const expected = line.substring(starIdx + 1, starIdx + 3);
+  let sum = 0;
+  for (let i = 0; i < body.length; i++) sum ^= body.charCodeAt(i);
+  return sum.toString(16).toUpperCase().padStart(2, '0') === expected.toUpperCase();
+}
+
 function parseNmeaLog(rawText: string): TrackPoint[] {
   const lines = rawText.split('\n');
   const points: TrackPoint[] = [];
   let currentPoint: Partial<TrackPoint> = {};
   let lastTimeStr = '';
+  let lastTimestamp = 0;
+  let sessionBaseYear: number | null = null;
 
   for (const line of lines) {
     const trimmed = line.trim();
     if (!trimmed.startsWith('$')) continue;
+    if (!verifyNmeaChecksum(trimmed)) continue;
+
     const parts = trimmed.split(',');
     const messageId = parts[0];
 
     if (messageId === '$GPRMC' || messageId === '$GNRMC') {
+      // Valid RMC sentences contain between 11 and 15 comma fields
+      if (parts.length < 11 || parts.length > 15) continue;
       if (parts[2] !== 'A') continue;
       const timeStr = parts[1];
       const dateStr = parts[9];
       const parsedTime = parseTime(timeStr, dateStr);
+      if (!parsedTime || isNaN(parsedTime.getTime())) continue;
+
+      const ptYear = parsedTime.getUTCFullYear();
+      if (sessionBaseYear === null) {
+        sessionBaseYear = ptYear;
+      } else if (Math.abs(ptYear - sessionBaseYear) > 1) {
+        // Discard corrupt spliced dates that jump years
+        continue;
+      }
+
+      const t = parsedTime.getTime();
+      if (lastTimestamp > 0 && t < lastTimestamp - 5000) {
+        // Discard points jumping backwards in time
+        continue;
+      }
+
       const lat = parseCoordinate(parts[3], parts[4]);
       const lng = parseCoordinate(parts[5], parts[6]);
       const speedKmH = parseFloat(parts[7]) * 1.852; 
 
-      if (parsedTime && !isNaN(parsedTime.getTime()) && lat !== null && !isNaN(lat) && lng !== null && !isNaN(lng) && !isNaN(speedKmH)) {
+      if (lat !== null && !isNaN(lat) && lng !== null && !isNaN(lng) && !isNaN(speedKmH)) {
         currentPoint = { time: parsedTime, lat, lng, speedKmH };
         lastTimeStr = timeStr;
+        lastTimestamp = t;
         points.push(currentPoint as TrackPoint);
       }
     } else if (messageId === '$GPGGA' || messageId === '$GNGGA') {
+      if (parts.length < 10 || parts.length > 16) continue;
       const timeStr = parts[1];
       if (timeStr === lastTimeStr && points.length > 0) {
         const altStr = parts[9];
-        if (altStr) points[points.length - 1].altitude = parseFloat(altStr);
+        if (altStr && !isNaN(parseFloat(altStr))) {
+          points[points.length - 1].altitude = parseFloat(altStr);
+        }
       }
     }
   }

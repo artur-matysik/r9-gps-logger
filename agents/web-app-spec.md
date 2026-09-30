@@ -4,11 +4,11 @@ The web application is a mobile-friendly React PWA designed for visualizing, ana
 
 ## Core Modules & Engine Logic
 
-### 1. Telemetry Parser (`src/utils/telemetryParser.ts`)
-* Supports: NMEA logs (`$GPRMC`, `$GPGGA`), RaceBox CSVs, and VBOX (`.vbo`).
-* **Coordinate Parsing:** Converts NMEA degrees and minutes (`ddmm.mmmm`) to standard decimal degrees with proper quadrant sign (`S`/`W` negative).
-* **Timestamp Normalization:** Converts GPS UTC timestamps into JavaScript `Date` objects. Reconstructs full ISO timestamps across midnight rollovers.
-* **Corrupted Sentence Handling:** Silently drops malformed sentences (e.g. spliced sentences or sentences failing basic length/comma checks) without aborting the entire file parse.
+### 1. Telemetry Ingestion & Caching (`src/utils/api.ts` & `src/utils/sessionCache.ts`)
+* **Pre-Parsed JSON Delivery:** Consumes lean JSON point arrays from `/api/sessions/:id/data` over HTTP Gzip compression, bypassing heavy client-side text parsing for high-speed loading on cellular networks.
+* **Client-Side IndexedDB Cache:** Downloaded session points are stored locally in the browser's IndexedDB (`r9_telemetry_cache`). Subsequent views of a session load in 0ms with zero network requests.
+* **Standardized VBO & Raw Export:** Allows downloading standardized `.vbo` files for Racelogic Circuit Tools or original raw logs.
+* **Fallback Client Parser (`src/utils/telemetryParser.ts`):** Handles client-side drag-and-drop parsing for offline or legacy responses (`.txt`, `.csv`, `.vbo`).
 
 ### 2. Lap Detection Engine (`src/utils/lapTimer.ts`)
 * Uses `turf.lineString` and `turf.lineIntersect` to detect when a vehicle's trajectory segment intersects the start/finish gate line.

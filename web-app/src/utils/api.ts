@@ -1,5 +1,6 @@
 import { parseTelemetryFile } from './telemetryParser';
 import type { TrackPoint } from './telemetryParser';
+import { getCachedSessionPoints, cacheSessionPoints, invalidateSessionCache } from './sessionCache';
 
 export interface SessionMeta {
   id: string;
@@ -52,22 +53,50 @@ export async function fetchSessions(filters: { rider_name?: string, track_name?:
   return res.json();
 }
 
-
-
+/**
+ * Fetches session track points with client-side IndexedDB caching and direct JSON decoding.
+ */
 export async function fetchSessionData(id: string): Promise<TrackPoint[]> {
+  // 1. Check client-side IndexedDB cache
+  const cachedPoints = await getCachedSessionPoints(id);
+  if (cachedPoints && cachedPoints.length > 0) {
+    return cachedPoints;
+  }
+
+  // 2. Fetch from backend
   const res = await fetch(`/api/sessions/${id}/data`);
   if (!res.ok) throw new Error('Failed to fetch session data');
-  
-  const rawText = await res.text();
-  
-  // Since we need a File object for the parser, we mock one
-  const file = new File([rawText], id, { type: 'text/plain' });
-  return await parseTelemetryFile(file);
+
+  const contentType = res.headers.get('content-type') || '';
+  let points: TrackPoint[];
+
+  if (contentType.includes('application/json')) {
+    const jsonPoints: any[] = await res.json();
+    points = jsonPoints.map(p => ({
+      time: new Date(p.time),
+      lat: p.lat,
+      lng: p.lng,
+      speedKmH: p.speedKmH,
+      altitude: p.altitude,
+      heading: p.heading,
+      satellites: p.satellites,
+    }));
+  } else {
+    // Fallback for legacy text files if any
+    const rawText = await res.text();
+    const file = new File([rawText], id, { type: 'text/plain' });
+    points = await parseTelemetryFile(file);
+  }
+
+  // 3. Cache points in IndexedDB
+  await cacheSessionPoints(id, points);
+  return points;
 }
 
 export async function deleteSession(id: string): Promise<void> {
   const res = await fetch(`/api/sessions/${id}`, { method: 'DELETE' });
   if (!res.ok) throw new Error('Failed to delete session');
+  await invalidateSessionCache(id);
 }
 
 export async function updateSession(id: string, updates: Partial<SessionMeta>): Promise<SessionMeta> {
@@ -78,4 +107,8 @@ export async function updateSession(id: string, updates: Partial<SessionMeta>): 
   });
   if (!res.ok) throw new Error('Failed to update session');
   return res.json();
+}
+
+export function getSessionExportUrl(id: string, format: 'vbo' | 'raw' = 'vbo'): string {
+  return `/api/sessions/${id}/export?format=${format}`;
 }
