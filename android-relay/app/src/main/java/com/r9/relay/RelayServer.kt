@@ -55,6 +55,13 @@ class RelayServer(private val context: Context, port: Int = 8000) : NanoHTTPD(po
                 val speedKbps = if (duration > 0) (totalRead / 1024.0) / (duration / 1000.0) else 0.0
                 log("Received locally! Size: $totalRead bytes. Speed: ${String.format("%.2f", speedKbps)} KB/s")
                 
+                // PHASE 1 BENCHMARK: Homelab Sync OFF (ESP32 <-> Mobile Wi-Fi ONLY)
+                val ENABLE_HOMELAB_SYNC = false
+                if (!ENABLE_HOMELAB_SYNC) {
+                    log("Homelab Sync OFF (Phase 1). Returning 200 OK immediately.")
+                    return newFixedLengthResponse(Response.Status.OK, MIME_PLAINTEXT, "OK")
+                }
+                
                 val forwarder = Forwarder(context)
                 
                 // 1. Check if already delivered

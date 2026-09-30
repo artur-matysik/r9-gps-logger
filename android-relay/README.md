@@ -12,9 +12,11 @@ To bypass this hardware limitation, we introduce the **Android Relay**.
 3. **Synchronous Acknowledgment:** The Android app blocks the ESP32's HTTP response until the Homelab explicitly confirms receipt (`HTTP 200`). If the Homelab accepts it, Android returns `200 OK` to the ESP32, which renames the file to `_SYNCED.txt`. If the Homelab is unreachable, Android returns `503 Unavailable`, forcing the ESP32 to preserve the log for the next sync attempt.
 
 ## Features
+* **Background Service Execution:** Runs as an Android Foreground Service (`RelayService`) with an ongoing notification. You can lock your phone screen, switch apps, or keep the phone in your pocket during a track session without interrupting the relay.
+* **CPU WakeLock & High-Perf WifiLock:** Prevents Android Doze and Wi-Fi power-saving throttling while the screen is turned off.
 * **Zero-Touch Auto-Routing:** The app contains a prioritised comma-separated list of Homelab IP addresses (e.g., Local Wi-Fi, Tailscale VPN, Public IP). It rapidly pings the list and seamlessly locks onto the fastest available route.
 * **Tailscale Support:** Automatically routes traffic securely through the Android phone's active Tailscale tunnel, eliminating the need to expose Port 3000 on the Homelab router.
-* **Samsung-Compatible:** Specifically built to bypass Samsung OneUI background execution restrictions.
+* **Samsung-Compatible:** Includes one-tap prompt to disable OEM battery optimization (`REQUEST_IGNORE_BATTERY_OPTIMIZATIONS`), preventing Samsung OneUI from killing the background service.
 
 ## Installation & Compilation
 This app is designed to be built headlessly without requiring Android Studio on your local machine.

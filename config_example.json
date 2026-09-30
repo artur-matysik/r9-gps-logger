@@ -7,7 +7,9 @@
     "timezone_offset": 8.0
   },
   "telegram": {
-    "send_log": true
+    "send_log": true,
+    "send_message": true,
+    "send_if_empty": false
   },
   "buttons": {
     "start_stop": 4,

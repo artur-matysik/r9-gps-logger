@@ -23,6 +23,10 @@
 // Talk to @userinfobot on Telegram to get your Chat ID
 #define TELEGRAM_CHAT_ID "<YOUR_TELEGRAM_CHAT_ID>"
 
+// Telegram Notification Settings
+#define TELEGRAM_SEND_MESSAGE   true  // Turn on/off Telegram notifications
+#define TELEGRAM_SEND_IF_EMPTY false  // Send message if there was no new files to sync
+
 // Physical Button Pin Mappings
 #define BUTTON_1_PIN 14 // Button 1
 #define BUTTON_2_PIN 27 // Button 2

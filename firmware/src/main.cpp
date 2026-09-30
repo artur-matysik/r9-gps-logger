@@ -2,6 +2,7 @@
 #include <HardwareSerial.h>
 #include <TinyGPSPlus.h>
 #include <BluetoothSerial.h>
+#include <esp_gap_bt_api.h>
 #include <SparkFun_u-blox_GNSS_Arduino_Library.h>
 #include <WiFi.h>
 #include <WebServer.h>
@@ -9,9 +10,8 @@
 #include <SPI.h>
 #include <U8g2lib.h>
 #include <Adafruit_NeoPixel.h>
-#include <WiFiClientSecure.h>
-#include <HTTPClient.h>
 #include <ArduinoJson.h>
+#include <WiFiClientSecure.h>
 
 #include "config.h"
 #include "web_ui.h"
@@ -37,11 +37,19 @@ TinyGPSPlus gps;
 BluetoothSerial SerialBT;
 SFE_UBLOX_GNSS myGNSS;
 
+enum RadioMode {
+  RADIO_OFF = 0,
+  RADIO_AP = 1,
+  RADIO_BT = 2,
+  RADIO_AP_BT = 3
+};
+
 // Forward Declarations
 void updateOLED(String customMessage = "");
 void pumpGps();
-void restoreNormalOperation(bool restoreAp = false);
-void toggleWiFiAP();
+void setRadioMode(RadioMode mode);
+void cycleRadioMode();
+void syncAllLogs(bool isWarmReboot = false);
 
 WebServer server(80);
 Adafruit_NeoPixel pixels(NUMPIXELS, NEOPIXEL_PIN, NEO_GRB + NEO_KHZ800);
@@ -93,6 +101,8 @@ struct AppConfig {
   int log_frequency_hz = 10;
   float timezone_offset = 8.0;
   bool telegram_send_log = true;
+  bool telegram_send_message = TELEGRAM_SEND_MESSAGE;
+  bool telegram_send_if_empty = TELEGRAM_SEND_IF_EMPTY;
   
   int btn_start_stop = DEFAULT_BTN_START_STOP;
   int btn_rate = DEFAULT_BTN_RATE;
@@ -109,6 +119,8 @@ void saveConfig() {
     doc["logging"]["frequency_hz"] = appConfig.log_frequency_hz;
     doc["logging"]["timezone_offset"] = appConfig.timezone_offset;
     doc["telegram"]["send_log"] = appConfig.telegram_send_log;
+    doc["telegram"]["send_message"] = appConfig.telegram_send_message;
+    doc["telegram"]["send_if_empty"] = appConfig.telegram_send_if_empty;
     doc["buttons"]["start_stop"] = appConfig.btn_start_stop;
     doc["buttons"]["rate"] = appConfig.btn_rate;
     doc["buttons"]["sync"] = appConfig.btn_sync;
@@ -128,7 +140,11 @@ void loadConfig() {
         appConfig.bt_stream = doc["bluetooth"]["stream"] | true;
         appConfig.log_frequency_hz = doc["logging"]["frequency_hz"] | 10;
         appConfig.timezone_offset = doc["logging"]["timezone_offset"] | 8.0;
-        appConfig.telegram_send_log = doc["telegram"]["send_log"] | true;
+        if (doc.containsKey("telegram")) {
+          appConfig.telegram_send_log = doc["telegram"]["send_log"] | true;
+          appConfig.telegram_send_message = doc["telegram"]["send_message"] | TELEGRAM_SEND_MESSAGE;
+          appConfig.telegram_send_if_empty = doc["telegram"]["send_if_empty"] | TELEGRAM_SEND_IF_EMPTY;
+        }
 
         if (doc.containsKey("buttons")) {
           appConfig.btn_start_stop = doc["buttons"]["start_stop"] | DEFAULT_BTN_START_STOP;
@@ -147,10 +163,14 @@ void loadConfig() {
 // Global State
 RTC_NOINIT_ATTR uint32_t syncMagic;
 RTC_NOINIT_ATTR bool bootIntoSync;
-RTC_NOINIT_ATTR char rtcStatusMsg[32];
+
 String persistentStatus = "";
+RadioMode currentRadioMode = RADIO_OFF;
 bool isApActive = false;
-String wifiStatusStr = "WiFi: OFF";
+bool isBtActive = false;
+bool btEverStarted = false;
+String radioStatusStr = "Radio: OFF";
+
 unsigned long lastDebugTime = 0;
 bool isLogging = false;
 int currentGpsRate = 10; // Overridden by config
@@ -162,8 +182,6 @@ bool splashActive = false;
 
 void setPersistentStatus(String msg) {
   persistentStatus = msg;
-  strncpy(rtcStatusMsg, msg.c_str(), sizeof(rtcStatusMsg) - 1);
-  rtcStatusMsg[sizeof(rtcStatusMsg) - 1] = '\0';
 }
 
 // Button Debouncing
@@ -217,75 +235,205 @@ void updateOLEDSyncProgress(String filename, int percent) {
     u8g2.sendBuffer();
 }
 
+void pumpGps() {
+  while (gpsSerial.available() > 0) {
+    gps.encode(gpsSerial.read());
+  }
+}
+
 bool uploadSingleFile(String filename) {
   File f = SD.open(filename, "r");
-  if (!f) return false;
+  if (!f) {
+    Serial.printf("Failed to open %s for reading\n", filename.c_str());
+    return false;
+  }
+  f.setBufferSize(32768); // 32KB buffer for optimized FATFS reads
 
-  Serial.print(F("Uploading to Homelab via ESP-IDF HTTPClient: "));
-  Serial.println(filename);
-  
-  updateOLEDSyncProgress(filename, 50);
+  size_t fileSize = f.size();
+  String cleanName = filename.startsWith("/") ? filename.substring(1) : filename;
+  IPAddress gateway = WiFi.gatewayIP();
 
-  HTTPClient http;
-  String url = "http://" + WiFi.gatewayIP().toString() + ":8000/api/sessions/upload-raw?filename=" + filename.substring(1);
-  Serial.println("Uploading to Android: " + url);
-  
-  http.begin(url);
-  http.setTimeout(60000); // 60 second TCP timeout
-  
-  // NATIVE ESP-IDF STREAMING: This pushes the file directly from the SD card into the LWIP network stack
-  int httpCode = http.sendRequest("POST", &f, f.size());
-  
-  updateOLEDSyncProgress(filename, 100);
-  
-  bool success = false;
-  if (httpCode > 0) {
-    Serial.printf("HTTP Response code: %d\n", httpCode);
-    String payload = http.getString();
-    Serial.println(payload);
-    if (httpCode == 200) success = true;
-  } else {
-    Serial.printf("HTTP Request failed: %s\n", http.errorToString(httpCode).c_str());
+  Serial.printf("Uploading session file: %s (%u bytes)\n", filename.c_str(), (unsigned)fileSize);
+  Serial.printf("Connecting to Android Relay at %s:8000...\n", gateway.toString().c_str());
+
+  updateOLEDSyncProgress(filename, 0);
+
+  WiFiClient client;
+  client.setTimeout(15);
+  if (!client.connect(gateway, 8000)) {
+    Serial.println(F("Failed to connect TCP socket to Android Relay (port 8000)"));
+    f.close();
+    return false;
+  }
+  client.setNoDelay(true);
+
+  // Send HTTP POST headers
+  String postHeader = "POST /api/sessions/upload-raw?filename=" + cleanName + " HTTP/1.1\r\n"
+                      "Host: " + gateway.toString() + ":8000\r\n"
+                      "Content-Type: text/plain\r\n"
+                      "Content-Length: " + String(fileSize) + "\r\n"
+                      "Connection: close\r\n\r\n";
+  client.print(postHeader);
+
+  // 8KB chunk buffer aligned with Android Relay NanoHTTPD buffer
+  static uint8_t buf[8192];
+  size_t bytesSent = 0;
+  unsigned long t0 = millis();
+  int lastProgress = 0;
+
+  while (f.available() > 0 && client.connected()) {
+    pumpGps();
+    size_t toRead = f.read(buf, sizeof(buf));
+    if (toRead == 0) break;
+
+    size_t written = client.write(buf, toRead);
+    bytesSent += written;
+    if (written != toRead) {
+      Serial.printf("Write mismatch: expected %u, wrote %u\n", (unsigned)toRead, (unsigned)written);
+      break;
+    }
+
+    if (fileSize > 0) {
+      int progress = (bytesSent * 100) / fileSize;
+      if (progress - lastProgress >= 10 || progress == 100) {
+        lastProgress = progress;
+        updateOLEDSyncProgress(filename, progress);
+      }
+    }
+  }
+  unsigned long durationSendMs = millis() - t0;
+  f.close();
+
+  if (bytesSent < fileSize) {
+    Serial.printf("Upload incomplete: sent %u of %u bytes\n", (unsigned)bytesSent, (unsigned)fileSize);
+    client.stop();
+    return false;
   }
 
-  http.end();
-  f.close();
-  
+  // Wait for phone response
+  unsigned long waitStart = millis();
+  while (client.connected() && !client.available() && (millis() - waitStart < 15000)) {
+    pumpGps();
+    delay(5);
+  }
+  unsigned long waitDurationMs = millis() - waitStart;
+  unsigned long totalDurationMs = durationSendMs + waitDurationMs;
+
+  String statusLine = client.readStringUntil('\n');
+  statusLine.trim();
+
+  double sendSec = durationSendMs / 1000.0;
+  double pureSpeedKBps = sendSec > 0 ? (bytesSent / 1024.0) / sendSec : 0.0;
+  double totalSpeedKBps = (totalDurationMs > 0) ? (bytesSent / 1024.0) / (totalDurationMs / 1000.0) : 0.0;
+
+  Serial.printf("HTTP Status: %s | Wi-Fi Send: %lu ms (%.1f KB/s) | Phone ACK: %lu ms | End-to-End: %.1f KB/s\n",
+                statusLine.c_str(), durationSendMs, pureSpeedKBps, waitDurationMs, totalSpeedKBps);
+
+  bool success = (statusLine.indexOf("200") != -1 || statusLine.indexOf("201") != -1);
+  if (success) {
+    updateOLEDSyncProgress(filename, 100);
+  } else {
+    Serial.println(F("Server response not OK"));
+  }
+
+  client.stop();
   return success;
 }
 
-void toggleWiFiAP() {
-  if (isApActive) {
+void setRadioMode(RadioMode mode) {
+  currentRadioMode = mode;
+  bool wantAp = (mode == RADIO_AP || mode == RADIO_AP_BT);
+  bool wantBt = (mode == RADIO_BT || mode == RADIO_AP_BT);
+
+  // Manage AP state
+  if (wantAp && !isApActive) {
+    Serial.println(F("Turning Wi-Fi AP ON..."));
+    WiFi.mode(wantBt ? WIFI_AP_STA : WIFI_AP);
+    WiFi.softAP("R9-GPS-Logger");
+    server.begin();
+    isApActive = true;
+  } else if (!wantAp && isApActive) {
     Serial.println(F("Turning Wi-Fi AP OFF..."));
     server.stop();
     WiFi.softAPdisconnect(true);
     WiFi.mode(WIFI_OFF);
     isApActive = false;
-    wifiStatusStr = "WiFi: OFF";
-    // Quick flash Yellow twice
-    for(int i=0; i<2; i++){ setNeoPixel(255, 100, 0); delay(80); setNeoPixel(0, 0, 0); delay(80); }
+  }
+
+  // Manage BT state
+  if (wantBt) {
+    if (!btEverStarted) {
+      Serial.println(F("Starting Bluetooth Classic (R9-GPS-Logger)..."));
+      if (SerialBT.begin("R9-GPS-Logger")) {
+        btEverStarted = true;
+        isBtActive = true;
+      } else {
+        Serial.println(F("Bluetooth init failed"));
+      }
+    } else if (!isBtActive) {
+      Serial.println(F("Resuming Bluetooth Classic advertising..."));
+      esp_bt_gap_set_scan_mode(ESP_BT_CONNECTABLE, ESP_BT_GENERAL_DISCOVERABLE);
+      isBtActive = true;
+    }
   } else {
-    Serial.println(F("Turning Wi-Fi AP ON..."));
-    WiFi.mode(WIFI_AP);
-    WiFi.softAP("R9-GPS-Logger");
-    server.begin();
-    isApActive = true;
-    wifiStatusStr = "WiFi: AP Mode";
-    IPAddress IP = WiFi.softAPIP();
-    Serial.print(F("AP IP address: "));
-    Serial.println(IP);
-    // Quick flash Cyan twice
-    for(int i=0; i<2; i++){ setNeoPixel(0, 255, 255); delay(80); setNeoPixel(0, 0, 0); delay(80); }
+    if (isBtActive) {
+      Serial.println(F("Pausing Bluetooth Classic radio..."));
+      if (SerialBT.hasClient()) {
+        SerialBT.disconnect();
+      }
+      esp_bt_gap_set_scan_mode(ESP_BT_NON_CONNECTABLE, ESP_BT_NON_DISCOVERABLE);
+      isBtActive = false;
+    }
+  }
+
+  // Update Status String and Visual Feedback
+  switch (currentRadioMode) {
+    case RADIO_OFF:
+      radioStatusStr = "Radio: OFF";
+      Serial.println(F("Radio Mode: OFF (WiFi & BT Disabled)"));
+      for (int i = 0; i < 2; i++) { setNeoPixel(255, 100, 0); delay(80); setNeoPixel(0, 0, 0); delay(80); }
+      break;
+    case RADIO_AP:
+      radioStatusStr = "Radio: AP (Web)";
+      Serial.println(F("Radio Mode: AP (Web UI active at 192.168.4.1)"));
+      for (int i = 0; i < 2; i++) { setNeoPixel(0, 255, 255); delay(80); setNeoPixel(0, 0, 0); delay(80); }
+      break;
+    case RADIO_BT:
+      radioStatusStr = "Radio: BT (Chrono)";
+      Serial.println(F("Radio Mode: BT (RaceChrono SPP active)"));
+      for (int i = 0; i < 2; i++) { setNeoPixel(0, 0, 255); delay(80); setNeoPixel(0, 0, 0); delay(80); }
+      break;
+    case RADIO_AP_BT:
+      radioStatusStr = "Radio: AP + BT";
+      Serial.println(F("Radio Mode: AP + BT (Both active)"));
+      for (int i = 0; i < 2; i++) { setNeoPixel(255, 0, 255); delay(80); setNeoPixel(0, 0, 0); delay(80); }
+      break;
   }
 }
 
+void cycleRadioMode() {
+  RadioMode nextMode = (RadioMode)((currentRadioMode + 1) % 4);
+  setRadioMode(nextMode);
+}
+
 void sendTelegramMessage(String text) {
-  if (!appConfig.telegram_send_log || String(TELEGRAM_BOT_TOKEN).indexOf("<") != -1) {
+  if (!appConfig.telegram_send_message) {
+    Serial.println(F("Telegram: Notifications disabled (telegram_send_message = false)."));
     return;
   }
+
+  if (strlen(TELEGRAM_BOT_TOKEN) == 0 || strcmp(TELEGRAM_BOT_TOKEN, "<YOUR_TELEGRAM_BOT_TOKEN>") == 0) {
+    Serial.println(F("Telegram: No valid bot token configured."));
+    return;
+  }
+
+  Serial.printf("Sending Telegram notification: %s\n", text.c_str());
+  updateOLED("SYNC: Telegram...");
+
   WiFiClientSecure client;
   client.setInsecure();
-  client.setTimeout(10);
+  client.setTimeout(10); // 10s timeout to prevent long hangs if hotspot has no WAN
+
   if (client.connect("api.telegram.org", 443)) {
     String payload = "{\"chat_id\":\"" + String(TELEGRAM_CHAT_ID) + "\",\"text\":\"" + text + "\"}";
     client.println("POST /bot" + String(TELEGRAM_BOT_TOKEN) + "/sendMessage HTTP/1.1");
@@ -296,43 +444,45 @@ void sendTelegramMessage(String text) {
     client.println("Connection: close");
     client.println();
     client.print(payload);
-    
-    // Clear buffer with timeout guard
-    unsigned long waitStart = millis();
-    while(client.connected() && millis() - waitStart < 3000) {
-       if(client.available()) { client.read(); }
-       else { delay(10); }
+
+    unsigned long start = millis();
+    while (client.connected() && millis() - start < 4000) {
+      pumpGps();
+      if (client.available()) {
+        client.read();
+      } else {
+        delay(10);
+      }
     }
     client.stop();
+    Serial.println(F("Telegram notification sent successfully."));
+  } else {
+    Serial.println(F("Telegram: Failed to connect to api.telegram.org (check hotspot internet connectivity)"));
   }
 }
 
-void syncAllLogs() {
-  updateOLED("SYNC: Connect WiFi...");
+void syncAllLogs(bool isWarmReboot) {
+  updateOLED("SYNC: Starting...");
+  Serial.println(F("Starting SYNC upload sequence..."));
 
-  // Temporarily turn off Bluetooth to free memory
-  if (SerialBT.hasClient()) {
-    Serial.println(F("Temporarily turning off Bluetooth to free memory..."));
+  RadioMode prevRadioMode = currentRadioMode;
+  if (!isWarmReboot) {
+    // If running in-place, pause current AP if running
+    if (isApActive) {
+      server.stop();
+      WiFi.softAPdisconnect(true);
+      isApActive = false;
+    }
   }
-  SerialBT.end();
-  btStop();
 
   Serial.println(F("Attempting to connect to Hotspot for SYNC..."));
   WiFi.mode(WIFI_STA);
-  
-  // Wait for STA driver to start, then set TX power limit (prevents brownout on weak power rails)
-  for (int attempt = 0; attempt < 25; attempt++) {
-    if (WiFi.setTxPower(WIFI_POWER_8_5dBm) == ESP_OK) {
-      Serial.println(F("Wi-Fi TX power limited to 8.5dBm."));
-      break;
-    }
-    delay(20);
-  }
-  
+  WiFi.setSleep(false); // Disable 802.11 modem sleep to maximize bulk transfer throughput
   WiFi.begin(HOTSPOT_SSID, HOTSPOT_PASSWORD);
   
   unsigned long startAttempt = millis();
-  while (WiFi.status() != WL_CONNECTED && millis() - startAttempt < 10000) {
+  while (WiFi.status() != WL_CONNECTED && millis() - startAttempt < 15000) {
+    pumpGps();
     delay(250);
     Serial.print(".");
   }
@@ -344,15 +494,24 @@ void syncAllLogs() {
     Serial.println(F("Not connected to Hotspot. Skipping SYNC."));
     
     for(int i=0; i<3; i++){ setNeoPixel(255, 255, 0); delay(200); setNeoPixel(0, 0, 0); delay(200); }
-    delay(2000);
+    delay(1500);
     
-    // Safely restore BT/AP by restarting cleanly
     WiFi.disconnect(true, true);
     WiFi.mode(WIFI_OFF);
-    delay(500);
-    ESP.restart();
+    if (isWarmReboot) {
+      ESP.restart();
+    } else {
+      setRadioMode(prevRadioMode);
+      pumpGps();
+      updateOLED();
+    }
     return;
   }
+
+  Serial.print(F("Hotspot connected. ESP32 IP: "));
+  Serial.print(WiFi.localIP());
+  Serial.print(F(", Gateway IP: "));
+  Serial.println(WiFi.gatewayIP());
 
   updateOLED("SYNC: Connected!");
   setNeoPixel(255, 0, 255);
@@ -363,6 +522,7 @@ void syncAllLogs() {
   File countRoot = SD.open("/");
   File countFile = countRoot.openNextFile();
   while (countFile) {
+    pumpGps();
     if (!countFile.isDirectory()) {
       String fname = String(countFile.name());
       if (!fname.startsWith("/")) fname = "/" + fname;
@@ -378,10 +538,12 @@ void syncAllLogs() {
   if (totalToSync == 0) {
     setPersistentStatus("Sync: No new files");
     updateOLED("SYNC: No files.");
-    sendTelegramMessage("No new sessions to sync.");
     Serial.println(F("No new sessions to sync."));
+    if (appConfig.telegram_send_message && appConfig.telegram_send_if_empty) {
+      sendTelegramMessage("No new sessions to sync.");
+    }
     for(int i=0; i<3; i++){ setNeoPixel(0, 255, 0); delay(200); setNeoPixel(0, 0, 0); delay(200); }
-    delay(2000);
+    delay(1000);
   } else {
     // Second Pass: Actually upload them
     int syncedCount = 0;
@@ -390,6 +552,7 @@ void syncAllLogs() {
     File file = root.openNextFile();
     
     while (file) {
+      pumpGps();
       if (file.isDirectory()) {
         file.close();
         file = root.openNextFile();
@@ -429,6 +592,9 @@ void syncAllLogs() {
           for(int i=0; i<3; i++){ setNeoPixel(255, 0, 0); delay(100); setNeoPixel(0, 0, 0); delay(100); }
           setPersistentStatus("Sync Failed (API)");
         }
+        if (syncedCount >= totalToSync) {
+          break; // Don't waste time scanning the rest of the SD card!
+        }
       }
       file = root.openNextFile();
     }
@@ -437,19 +603,33 @@ void syncAllLogs() {
     if (!anyFailed) {
       setPersistentStatus("Sync OK (" + String(syncedCount) + "/" + String(totalToSync) + ")");
       updateOLED("SYNC: Finished!");
-      sendTelegramMessage("Successfully synced " + String(syncedCount) + " session(s).");
-      delay(2000);
+      if (appConfig.telegram_send_message) {
+        sendTelegramMessage("Successfully synced " + String(syncedCount) + " session(s).");
+      }
+      delay(800);
+    } else {
+      if (appConfig.telegram_send_message) {
+        sendTelegramMessage("Sync finished with errors: synced " + String(syncedCount) + "/" + String(totalToSync) + " session(s).");
+      }
     }
   }
   
-  // Safely restore BT
-  WiFi.disconnect(true, true);
+  // Safely tear down STA Wi-Fi
+  WiFi.setAutoReconnect(false);
+  WiFi.disconnect(true, false);
   WiFi.mode(WIFI_OFF);
-  delay(500);
-  
-  // We reboot back to normal to restore BT/AP gracefully!
-  Serial.println(F("Sync complete. Rebooting back to normal mode..."));
-  ESP.restart();
+  delay(50);
+
+  if (isWarmReboot) {
+    Serial.println(F("Sync complete. Warm rebooting back to normal mode..."));
+    ESP.restart();
+  } else {
+    Serial.println(F("In-place sync complete. Restoring previous radio state..."));
+    setRadioMode(prevRadioMode);
+    pumpGps();
+    updateOLED();
+    Serial.println(F("In-place sync finished. Peripherals and GPS intact!"));
+  }
 }
 
 // ---------------------------------------------------------
@@ -581,6 +761,8 @@ void handleGetSettings() {
   doc["logging"]["frequency_hz"] = appConfig.log_frequency_hz;
   doc["logging"]["timezone_offset"] = appConfig.timezone_offset;
   doc["telegram"]["send_log"] = appConfig.telegram_send_log;
+  doc["telegram"]["send_message"] = appConfig.telegram_send_message;
+  doc["telegram"]["send_if_empty"] = appConfig.telegram_send_if_empty;
   String json;
   serializeJson(doc, json);
   unsigned long start = millis();
@@ -611,8 +793,16 @@ void handlePostSettings() {
       if (doc["logging"].containsKey("timezone_offset")) {
         appConfig.timezone_offset = doc["logging"]["timezone_offset"];
       }
-      if (doc["telegram"].containsKey("send_log")) {
-        appConfig.telegram_send_log = doc["telegram"]["send_log"];
+      if (doc.containsKey("telegram")) {
+        if (doc["telegram"].containsKey("send_log")) {
+          appConfig.telegram_send_log = doc["telegram"]["send_log"];
+        }
+        if (doc["telegram"].containsKey("send_message")) {
+          appConfig.telegram_send_message = doc["telegram"]["send_message"];
+        }
+        if (doc["telegram"].containsKey("send_if_empty")) {
+          appConfig.telegram_send_if_empty = doc["telegram"]["send_if_empty"];
+        }
       }
       saveConfig();
       server.sendHeader("Connection", "close");
@@ -722,8 +912,8 @@ void updateOLED(String customMessage) {
     u8g2.drawStr(0, 25, "Waiting for fix...");
   }
   
-  // Line 3: WiFi / Sync Status
-  u8g2.drawStr(0, 40, wifiStatusStr.c_str());
+  // Line 3: Radio / Sync Status
+  u8g2.drawStr(0, 40, radioStatusStr.c_str());
   
   // Line 4: Logging Status or Custom Sync Status
   if (customMessage != "") {
@@ -771,10 +961,6 @@ void setup() {
   if (syncMagic != 0xDEADBEEF) {
     syncMagic = 0xDEADBEEF;
     bootIntoSync = false;
-    rtcStatusMsg[0] = '\0';
-    persistentStatus = "";
-  } else {
-    persistentStatus = String(rtcStatusMsg);
   }
 
   // Setup NeoPixel
@@ -802,8 +988,8 @@ void setup() {
   Serial.println(F("Starting GPS Logger (Milestone 5)..."));
   Serial.printf("Reset reason: %d\n", (int)esp_reset_reason());
 
-  // Initialize SD with 20MHz SPI (default is 4MHz) for maximum read speed
-  if (!SD.begin(5, SPI, 20000000)) {
+  // Initialize SD with 40MHz SPI (default is 4MHz) for maximum read speed
+  if (!SD.begin(5, SPI, 40000000)) {
     Serial.println(F("An Error has occurred while mounting SD"));
   } else {
     Serial.println(F("SD mounted successfully"));
@@ -820,8 +1006,8 @@ void setup() {
 
   if (bootIntoSync) {
     bootIntoSync = false;
-    Serial.println("Booted into SYNC mode. Heap is totally clean!");
-    syncAllLogs();
+    Serial.println(F("Booted into clean SYNC mode!"));
+    syncAllLogs(true); // Upload and reboot cleanly
   }
 
   // GPS Setup
@@ -846,16 +1032,14 @@ void setup() {
     Serial.println(F("Error: Could not communicate with GPS at 115200 baud."));
   }
 
-  // Bluetooth Setup
-  if (!SerialBT.begin("R9-GPS-Logger")) {
-    Serial.println(F("Bluetooth init error"));
-  }
-
-  // WiFi Setup: AP is OFF by default to eliminate RF coexistence and save battery
+  // Radios default to OFF (0 RF contention, 100% clean heap)
   WiFi.mode(WIFI_OFF);
   isApActive = false;
-  wifiStatusStr = "WiFi: OFF";
-  Serial.println(F("Wi-Fi AP is OFF by default. Press Button 2 (GPIO 27) to toggle AP on/off."));
+  isBtActive = false;
+  btEverStarted = false;
+  currentRadioMode = RADIO_OFF;
+  radioStatusStr = "Radio: OFF";
+  Serial.println(F("Radios default to OFF. Press Button 2 (GPIO 27) to cycle: AP -> BT -> AP+BT -> OFF."));
 
   // Web Server Routing
   server.on("/", handleRoot);
@@ -973,22 +1157,28 @@ void loop() {
       forceOledUpdate = true;
       if (syncButtonState == LOW) { // Button was just pressed
         if (!isLogging) {
-           Serial.println(F("SYNC button pressed! Rebooting to sync..."));
-           bootIntoSync = true;
-           updateOLED("SYNC: Rebooting...");
-           delay(1000);
-           ESP.restart();
+          if (btEverStarted) {
+            Serial.println(F("Bluetooth was active; performing warm reboot into clean SYNC mode..."));
+            bootIntoSync = true;
+            updateOLED("SYNC: Rebooting...");
+            delay(800);
+            ESP.restart();
+          } else {
+            Serial.println(F("Bluetooth was never initialized; performing 100% IN-PLACE SYNC..."));
+            syncAllLogs(false);
+            forceOledUpdate = true;
+          }
         } else {
-           Serial.println(F("Cannot sync while logging. Stop logging first."));
-           // Flash Yellow once
-           setNeoPixel(255, 255, 0); delay(200); setNeoPixel(0, 0, 0);
+          Serial.println(F("Cannot sync while logging. Stop logging first."));
+          // Flash Yellow once
+          setNeoPixel(255, 255, 0); delay(200); setNeoPixel(0, 0, 0);
         }
       }
     }
   }
   lastSyncButtonState = syncReading;
 
-  // 1e. Handle Wi-Fi AP Toggle Button
+  // 1e. Handle Radio Mode Cycle Button (Button 2)
   int wifiPin = getPinForButton(appConfig.btn_wifi);
   int wifiReading = wifiPin >= 0 ? digitalRead(wifiPin) : HIGH;
   if (wifiReading != lastWifiButtonState) {
@@ -1000,7 +1190,7 @@ void loop() {
       wifiButtonState = wifiReading;
       forceOledUpdate = true;
       if (wifiButtonState == LOW) { // Button was just pressed
-        toggleWiFiAP();
+        cycleRadioMode();
       }
     }
   }
@@ -1018,8 +1208,8 @@ void loop() {
     uint8_t buf[128];
     size_t bytesRead = gpsSerial.readBytes(buf, min(availableBytes, 128));
     
-    // Route to Bluetooth (RaceChrono)
-    if (appConfig.bt_stream && SerialBT.hasClient()) {
+    // Route to Bluetooth (RaceChrono) only when BT is active
+    if (isBtActive && appConfig.bt_stream && SerialBT.hasClient()) {
       SerialBT.write(buf, bytesRead);
     }
     
@@ -1035,8 +1225,10 @@ void loop() {
   }
 
   // Flush incoming BT to prevent accidental reconfiguration
-  while (SerialBT.available() > 0) {
-    SerialBT.read();
+  if (isBtActive) {
+    while (SerialBT.available() > 0) {
+      SerialBT.read();
+    }
   }
 
   // 3. Update LED Status Indicator
@@ -1096,14 +1288,8 @@ void loop() {
       Serial.print(isLogging ? "YES" : "NO");
     }
     
-    Serial.print(F(" | WiFi: "));
-    if (WiFi.status() == WL_CONNECTED) {
-      Serial.println(WiFi.localIP());
-    } else if (isApActive) {
-      Serial.println(WiFi.softAPIP());
-    } else {
-      Serial.println("OFF");
-    }
+    Serial.print(F(" | "));
+    Serial.println(radioStatusStr);
     
     lastDebugTime = millis();
     }

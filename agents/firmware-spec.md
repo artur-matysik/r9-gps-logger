@@ -58,15 +58,16 @@ Buttons map dynamic software functions to physical pins using `INPUT_PULLUP`. Th
   * If GPS lacks a valid date/time, it generates `/log_1.txt` (incrementing counter).
   * If valid, it converts GPS UTC to local time (via `timezone_offset`) and generates `/log_YYYYMMDD_HHMMSS.txt`.
   * When stopping, it calculates total duration and renames the file to append it (e.g., `/log_YYYYMMDD_HHMMSS_D60.txt`).
-* **WIFI:**
-  * Toggles the local Wi-Fi Access Point (`R9-GPS-Logger`, 192.168.4.1) and Web Server on and off on-demand.
+* **WIFI / RADIO:**
+  * Cycles Radio Modes sequentially: `RADIO_OFF` $\rightarrow$ `RADIO_AP` $\rightarrow$ `RADIO_BT` $\rightarrow$ `RADIO_AP_BT` $\rightarrow$ `RADIO_OFF`.
   * Defaults to Button 2 (GPIO 27).
+  * Bluetooth is OFF by default on boot, ensuring 0% RF interference and 100% clean heap during standalone logging.
 * **RATE:** 
   * Instantly cycles the GPS module between 1Hz, 5Hz, and 10Hz via UBX commands. 
   * Updates `config.json` to persist the new default.
 * **SYNC:** 
   * Initiates the Hotspot upload sequence. Refuses to start if actively logging.
-  * Runs directly in-place without rebooting, continuously draining the GPS UART and preserving satellite fix and ephemeris tracking.
+  * **Smart Sync Execution:** If Bluetooth was never initialized during the session (`btEverStarted == false`), it executes **100% in-place sync** without rebooting. If Bluetooth was ever activated, it executes a clean warm reboot into sync mode (`bootIntoSync` in RTC memory) to completely free the 2.4 GHz radio from Bluedroid time-slice starvation.
 
 ---
 
@@ -76,8 +77,10 @@ Buttons map dynamic software functions to physical pins using `INPUT_PULLUP`. Th
 * **Solid Green:** GPS has a valid lock.
 * **Blinking Red:** Actively writing a log session to the SD card.
 * **Solid Purple/Pink:** Sync process is active (connected to WiFi Hotspot).
-* **2x Cyan Blinks:** Wi-Fi AP turned ON.
-* **2x Yellow/Orange Blinks:** Wi-Fi AP turned OFF.
+* **2x Cyan Blinks:** Switched to Wi-Fi AP Mode (`Radio: AP (Web)`).
+* **2x Blue Blinks:** Switched to Bluetooth Classic (`Radio: BT (Chrono)`).
+* **2x Magenta Blinks:** Switched to AP + BT Mode (`Radio: AP + BT`).
+* **2x Yellow/Orange Blinks:** Radios turned OFF (`Radio: OFF`).
 * **3x Green Blinks:** File upload succeeded.
 * **3x Red Blinks:** File upload failed.
 * **3x Yellow Blinks:** Sync aborted (Failed to connect to Hotspot).
@@ -87,18 +90,30 @@ Buttons map dynamic software functions to physical pins using `INPUT_PULLUP`. Th
 ## 5. Sync Sequence & Android Relay Architecture
 Uploading large 2MB+ text logs directly from the ESP32 to remote servers over cellular high-latency connections suffers from the TCP Bandwidth-Delay Product (BDP) bottleneck on the ESP32's 5KB TCP window. The ESP32 dumps logs locally to the Android Relay app over Wi-Fi (~310 KB/s), and the Android app forwards them over Cellular.
 
-### Safe Execution Flow:
-1. **Trigger Sync & Warm Reboot:** Pressing Button 1 sets `bootIntoSync = true` in RTC memory and triggers `ESP.restart()`.
-2. **Boot into Clean Heap:** In `setup()`, the firmware detects `bootIntoSync` and executes `syncAllLogs()` immediately after mounting SD and setting up pins:
-   * **Bluetooth Classic, GPS UART, and WebServer are never initialized**, freeing 250KB+ contiguous heap and giving Wi-Fi 100% unimpeded access to the 2.4 GHz radio.
-   * Disables Bluetooth silicon via `btStop()` and starts pure `WIFI_STA`.
-   * Sets TX power limit to 8.5dBm to avoid brownouts on weak USB cables.
-3. **Scan & Upload to Android Relay:**
-   * Searches SD card root for `/log_*.txt` ignoring `_SYNCED`.
-   * Uploads to the Android Relay at `http://<gatewayIP>:8000/api/sessions/upload-raw?filename=...` using ESP-IDF `HTTPClient` with native streaming.
-   * Android Relay receives the file locally at ~310 KB/s, forwards it over Tailscale to Homelab, and returns `200 OK` on success.
-   * If `200 OK`, ESP32 renames the file to `_SYNCED.txt`. If `503 Unavailable`, file is preserved.
-4. **Reboot to Normal Mode:** ESP32 disconnects Wi-Fi and reboots (`ESP.restart()`) cleanly back to normal mode with Bluetooth, GPS at 10Hz, and OLED dashboard active.
+### Execution Flow:
+1. **Trigger Sync (Button 1):**
+   - **Branch A (BT never initialized):** `syncAllLogs(false)` runs directly **in-place** with zero reboot. Without Bluetooth in memory, heap is >250KB and Wi-Fi STA operates with 0% RF contention at full 310 KB/s.
+   - **Branch B (BT was active):** Sets `bootIntoSync = true` in RTC memory and performs a warm reboot (`ESP.restart()`). On reboot, `setup()` runs `syncAllLogs(true)` before Bluetooth silicon is initialized, ensuring 100% unimpeded radio access, and reboots back to normal mode once done.
+2. **Wi-Fi Radio Transition:**
+   - Swaps to `WIFI_STA` and connects to Hotspot (`HOTSPOT_SSID`) at standard Wi-Fi TX power.
+3. **Scan & Stream Upload to Android Relay:**
+   - Searches SD card root for `/log_*.txt` ignoring `_SYNCED`.
+   - Connects to Android Relay at `http://<gatewayIP>:8000/api/sessions/upload-raw?filename=...` using raw `WiFiClient` with `setNoDelay(true)` and modem sleep disabled (`WiFi.setSleep(false)`).
+   - Reads SD card with 40MHz SPI bus and 32KB buffer (`f.setBufferSize(32768)`).
+   - Streams file in **8192-byte chunks** matching Android Relay NanoHTTPD's exact read buffer, eliminating TCP packet fragmentation.
+   - Pushes GPS characters continuously (`pumpGps()`) during socket writes to maintain satellite lock.
+   - Updates OLED progress bar dynamically every 10% during transmission.
+   - Measures and logs pure Wi-Fi transfer speed separately from the Android Relay / Homelab acknowledgment wait time.
+   - Android Relay receives the file locally (returning `200 OK` in <40ms when local ingestion succeeds).
+   - If `200 OK`, ESP32 renames the file to `_SYNCED.txt`. If failed, file is preserved.
+4. **Telegram Notifications (`sendTelegramMessage`):**
+   - Controlled by `telegram_send_message` (master switch in `config.h` / `config.json`).
+   - If no new sessions were found: sends notification only if `telegram_send_if_empty == true`.
+   - If sessions were synced: sends completion summary (`"Successfully synced X session(s)."`).
+   - Connects to `api.telegram.org:443` via `WiFiClientSecure` (`setInsecure()`, 10s timeout, GPS pump active).
+5. **Restore Normal Operation:**
+   - In Branch A: Wi-Fi STA disconnects, previous radio mode is restored in-place, and normal `loop()` resumes seamlessly.
+   - In Branch B: Wi-Fi STA disconnects and ESP32 reboots cleanly back to normal mode.
 
 ---
 
