@@ -1,10 +1,11 @@
-import { useState, useRef } from 'react';
+import { useState, useRef, useMemo } from 'react';
 import { Upload, Timer, Edit2, X, AlertTriangle } from 'lucide-react';
 import type { TrackPoint } from './utils/telemetryParser';
-import { detectLaps, generateStartFinishGate } from './utils/lapTimer';
+import { detectLaps, generateGateLine } from './utils/lapTimer';
 import type { Lap, GateDef } from './utils/lapTimer';
-import { findNearbyTrack, saveTrack, editTrack } from './utils/trackManager';
+import { findNearbyTrack, saveTrack, editTrack, normalizeTrack } from './utils/trackManager';
 import type { SavedTrack } from './utils/trackManager';
+import { analyzeLapTurns } from './utils/turnAnalyzer';
 
 import TrackMap from './components/TrackMap';
 import TelemetryChart from './components/TelemetryChart';
@@ -25,76 +26,79 @@ export default function App() {
   
   // Track Editor state
   const [isEditing, setIsEditing] = useState(false);
-  const [tempGateCenter, setTempGateCenter] = useState<[number, number] | null>(null);
-  const [tempBearing, setTempBearing] = useState<number>(0);
-  const [tempWidth, setTempWidth] = useState<number>(40);
-  const [tempOffsetLat, setTempOffsetLat] = useState<number>(0);
-  const [tempOffsetLng, setTempOffsetLng] = useState<number>(0);
+  const [tempTrack, setTempTrack] = useState<SavedTrack | null>(null);
+  const [editorTab, setEditorTab] = useState<'sf' | 'sectors' | 'turns' | 'refLine'>('sf');
+  const [editingTarget, setEditingTarget] = useState<{
+    type: 'startFinish' | 'sector' | 'turn';
+    sectorId?: string;
+    turnId?: string;
+    element?: 'entry' | 'apex' | 'exit';
+  }>({ type: 'startFinish' });
 
+  const [selectedTurnId, setSelectedTurnId] = useState<string | null>(null);
   const [mapFocusKey, setMapFocusKey] = useState<string>('init');
+  const [showTrackLayout, setShowTrackLayout] = useState<boolean>(false);
 
   // Tabs & Navigation
   const [activeTab, setActiveTab] = useState<'telemetry' | 'stats' | 'config'>('telemetry');
   const [refreshTrigger, setRefreshTrigger] = useState(0);
 
   const [zoomWindow, setZoomWindow] = useState<[number, number] | null>(null);
-
   const fileInputRef = useRef<HTMLInputElement>(null);
-
   const [currentSessionId, setCurrentSessionId] = useState<string | null>(null);
 
-  const processLaps = async (points: TrackPoint[], track: SavedTrack | null, overrideCenter?: [number, number], overrideBearing?: number, overrideWidth?: number, overrideSessionId?: string) => {
-    let sfGate: GateDef | null = null;
-    let sectors: GateDef[] = [];
-    
-    if (overrideCenter) {
-      sfGate = {
-        id: 'temp',
-        bearing: overrideBearing ?? 0,
-        line: generateStartFinishGate(overrideCenter, overrideBearing ?? 0, overrideWidth ?? 40)
-      };
-    } else if (track) {
-      sfGate = {
-        id: track.id,
-        bearing: track.bearing,
-        line: generateStartFinishGate(track.centerLngLat, track.bearing, track.widthMeters)
-      };
-      sectors = (track.sectors || []).map(s => ({
-        id: s.id,
-        bearing: s.bearing,
-        line: generateStartFinishGate(s.centerLngLat, s.bearing, s.widthMeters)
-      }));
+  const processLaps = async (points: TrackPoint[], track: SavedTrack | null, overrideSessionId?: string) => {
+    if (!track) {
+      setLaps([]);
+      return;
     }
-    
-    if (sfGate) {
-      const detectedLaps = detectLaps(points, sfGate, sectors);
-      setLaps(detectedLaps);
 
-      // Update backend with new stats if we have a session ID
-      const targetSessionId = overrideSessionId || currentSessionId;
-      if (targetSessionId && detectedLaps.length > 0) {
-        let bestLapTime = Infinity;
-        for (const lap of detectedLaps) {
-          if (lap.lapTimeMs > 0 && lap.lapTimeMs < bestLapTime) {
-            bestLapTime = lap.lapTimeMs;
-          }
-        }
-        
-        if (bestLapTime !== Infinity) {
-          try {
-            await updateSession(targetSessionId, { 
-              best_lap_time: bestLapTime,
-              lap_count: detectedLaps.length,
-              track_name: track?.name || undefined
-            });
-            setRefreshTrigger(prev => prev + 1);
-          } catch (e) {
-            console.error("Failed to update session stats", e);
-          }
+    const sfGate: GateDef = {
+      id: track.id,
+      bearing: track.startFinish.bearing,
+      line: generateGateLine(track.startFinish.centerLngLat, track.startFinish.bearing, track.startFinish.widthMeters)
+    };
+
+    const sectorGates: GateDef[] = (track.sectors || [])
+      .map((s): GateDef | null => {
+        const turn = (track.turns || []).find(t => t.id === s.turnId);
+        if (!turn) return null;
+        const gate = s.boundary === 'entry' ? turn.entryGate : turn.exitGate;
+        if (!gate) return null;
+        return {
+          id: s.id,
+          bearing: gate.bearing,
+          widthMeters: gate.widthMeters,
+          line: generateGateLine(gate.centerLngLat, gate.bearing, gate.widthMeters)
+        };
+      })
+      .filter((g): g is GateDef => g !== null);
+
+    const detectedLaps = detectLaps(points, sfGate, sectorGates);
+    setLaps(detectedLaps);
+
+    // Update backend with new stats if we have a session ID
+    const targetSessionId = overrideSessionId || currentSessionId;
+    if (targetSessionId && detectedLaps.length > 0) {
+      let bestLapTime = Infinity;
+      for (const lap of detectedLaps) {
+        if (lap.lapTimeMs > 0 && lap.lapTimeMs < bestLapTime) {
+          bestLapTime = lap.lapTimeMs;
         }
       }
-    } else {
-      setLaps([]);
+      
+      if (bestLapTime !== Infinity) {
+        try {
+          await updateSession(targetSessionId, { 
+            best_lap_time: bestLapTime,
+            lap_count: detectedLaps.length,
+            track_name: track?.name || undefined
+          });
+          setRefreshTrigger(prev => prev + 1);
+        } catch (e) {
+          console.error("Failed to update session stats", e);
+        }
+      }
     }
   };
 
@@ -104,8 +108,9 @@ export default function App() {
     setSelectedLap(null);
     setZoomWindow(null);
     setActiveTrack(null);
-    setTempGateCenter(null);
+    setTempTrack(null);
     setIsEditing(false);
+    setSelectedTurnId(null);
     setMapFocusKey('file_' + Date.now());
 
     if (points.length > 0) {
@@ -116,7 +121,7 @@ export default function App() {
       
       if (nearbyTrack) {
         setActiveTrack(nearbyTrack);
-        await processLaps(points, nearbyTrack, undefined, undefined, undefined, sessionId);
+        await processLaps(points, nearbyTrack, sessionId);
         setMapFocusKey('track_' + nearbyTrack.id + '_' + Date.now());
       }
     }
@@ -177,119 +182,167 @@ export default function App() {
     }
   };
 
+  // Immediate incorporation of edited track values into current session
+  const handleEditorTrackChange = (updatedTrack: SavedTrack) => {
+    setTempTrack(updatedTrack);
+    processLaps(trackPoints, updatedTrack);
+  };
+
   const handleMapClick = (lat: number, lng: number) => {
-    if (trackPoints.length === 0 || !isEditing) return;
+    if (trackPoints.length === 0 || !isEditing || !tempTrack) return;
     
-    setTempGateCenter([lng, lat]);
-    setActiveTrack(null);
-    processLaps(trackPoints, null, [lng, lat], tempBearing, tempWidth);
-  };
-
-  const handleCenterDrag = (lat: number, lng: number) => {
-    if (!isEditing) return;
-    setTempGateCenter([lng, lat]);
-    processLaps(trackPoints, null, [lng, lat], tempBearing, tempWidth);
-  };
-
-  const handleEditorChange = (bearing: number, width: number, offsetLat: number, offsetLng: number) => {
-    setTempBearing(bearing);
-    setTempWidth(width);
-    setTempOffsetLat(offsetLat);
-    setTempOffsetLng(offsetLng);
-    if (tempGateCenter) {
-      processLaps(trackPoints, null, tempGateCenter, bearing, width);
+    if (editingTarget.type === 'startFinish') {
+      const updated: SavedTrack = {
+        ...tempTrack,
+        startFinish: { ...tempTrack.startFinish, centerLngLat: [lng, lat] }
+      };
+      handleEditorTrackChange(updated);
+    } else if (editingTarget.type === 'turn' && editingTarget.turnId) {
+      const updatedTurns = tempTrack.turns.map(t => {
+        if (t.id !== editingTarget.turnId) return t;
+        if (editingTarget.element === 'entry') {
+          return { ...t, entryGate: { ...t.entryGate, centerLngLat: [lng, lat] as [number, number] } };
+        } else if (editingTarget.element === 'exit') {
+          return { ...t, exitGate: { ...t.exitGate, centerLngLat: [lng, lat] as [number, number] } };
+        } else {
+          return { ...t, apex: { ...t.apex, centerLngLat: [lng, lat] as [number, number] } };
+        }
+      });
+      handleEditorTrackChange({ ...tempTrack, turns: updatedTurns });
     }
   };
 
+  const handleCenterDrag = (lat: number, lng: number) => {
+    if (!isEditing || !tempTrack) return;
+    const updated: SavedTrack = {
+      ...tempTrack,
+      startFinish: { ...tempTrack.startFinish, centerLngLat: [lng, lat] }
+    };
+    handleEditorTrackChange(updated);
+  };
+
+  const handleTurnGateDrag = (turnId: string, gateType: 'entry' | 'exit', lat: number, lng: number) => {
+    if (!isEditing || !tempTrack) return;
+    const updatedTurns = tempTrack.turns.map(t => {
+      if (t.id !== turnId) return t;
+      return {
+        ...t,
+        [gateType === 'entry' ? 'entryGate' : 'exitGate']: {
+          ...t[gateType === 'entry' ? 'entryGate' : 'exitGate'],
+          centerLngLat: [lng, lat] as [number, number]
+        }
+      };
+    });
+    handleEditorTrackChange({ ...tempTrack, turns: updatedTurns });
+  };
+
+  const handleApexDrag = (turnId: string, lat: number, lng: number) => {
+    if (!isEditing || !tempTrack) return;
+    const updatedTurns = tempTrack.turns.map(t => {
+      if (t.id !== turnId) return t;
+      return {
+        ...t,
+        apex: { ...t.apex, centerLngLat: [lng, lat] as [number, number] }
+      };
+    });
+    handleEditorTrackChange({ ...tempTrack, turns: updatedTurns });
+  };
+
   const handleSaveTrack = () => {
-    if (!tempGateCenter) return;
+    if (!tempTrack) return;
     
-    if (activeTrack) {
-      const updatedTrack = editTrack({
-        ...activeTrack,
-        centerLngLat: tempGateCenter,
-        bearing: tempBearing,
-        widthMeters: tempWidth,
-        mapOffset: { lat: tempOffsetLat, lng: tempOffsetLng }
-      });
-      setActiveTrack(updatedTrack);
+    if (activeTrack && activeTrack.id === tempTrack.id) {
+      const updated = editTrack(tempTrack);
+      setActiveTrack(updated);
       setIsEditing(false);
-      setTempGateCenter(null);
-      processLaps(trackPoints, updatedTrack);
-      setMapFocusKey('track_' + updatedTrack.id + '_' + Date.now());
-      alert("Track updated successfully!");
+      setTempTrack(null);
+      processLaps(trackPoints, updated);
+      setMapFocusKey('track_' + updated.id + '_' + Date.now());
+      alert("Track definition updated successfully!");
     } else {
-      const name = prompt("Enter a name for this track (e.g., Siglap Circuit):");
-      if (name) {
-        const newTrack = saveTrack({
-          name,
-          centerLngLat: tempGateCenter,
-          bearing: tempBearing,
-          widthMeters: tempWidth,
-          sectors: [],
-          mapOffset: { lat: tempOffsetLat, lng: tempOffsetLng }
-        });
-        setActiveTrack(newTrack);
-        setIsEditing(false);
-        setTempGateCenter(null);
-        processLaps(trackPoints, newTrack);
-        setMapFocusKey('track_' + newTrack.id + '_' + Date.now());
-        alert("Track saved! It will auto-load next time you upload a session near this location.");
+      let trackName = tempTrack.name;
+      if (!trackName || trackName === 'New Track' || trackName.trim() === '') {
+        const entered = prompt("Enter a name for this track (e.g., Sepang International Circuit):");
+        if (!entered) return;
+        trackName = entered.trim();
       }
+      const newTrack = saveTrack({
+        ...tempTrack,
+        name: trackName
+      });
+      setActiveTrack(newTrack);
+      setIsEditing(false);
+      setTempTrack(null);
+      processLaps(trackPoints, newTrack);
+      setMapFocusKey('track_' + newTrack.id + '_' + Date.now());
+      alert("Track saved! It will automatically load for future sessions near this location.");
     }
   };
 
   const handleCancelEdit = () => {
     setIsEditing(false);
-    setTempGateCenter(null);
+    setTempTrack(null);
     if (activeTrack) {
       processLaps(trackPoints, activeTrack);
     } else {
-      processLaps(trackPoints, null);
+      setLaps([]);
     }
   };
 
   const enterEditMode = () => {
     setIsEditing(true);
     if (activeTrack) {
-      setTempGateCenter(activeTrack.centerLngLat);
-      setTempBearing(activeTrack.bearing);
-      setTempWidth(activeTrack.widthMeters);
-      setTempOffsetLat(activeTrack.mapOffset?.lat || 0);
-      setTempOffsetLng(activeTrack.mapOffset?.lng || 0);
-      processLaps(trackPoints, null, activeTrack.centerLngLat, activeTrack.bearing, activeTrack.widthMeters);
+      setTempTrack(JSON.parse(JSON.stringify(activeTrack)));
+      setEditorTab('sf');
+      setEditingTarget({ type: 'startFinish' });
+      processLaps(trackPoints, activeTrack);
     } else {
-      const midPoint = trackPoints[Math.floor(trackPoints.length / 2)];
-      setTempGateCenter([midPoint.lng, midPoint.lat]);
-      setTempBearing(0);
-      setTempWidth(40);
-      setTempOffsetLat(0);
-      setTempOffsetLng(0);
-      processLaps(trackPoints, null, [midPoint.lng, midPoint.lat], 0, 40);
+      const midPoint = trackPoints.length > 0 
+        ? trackPoints[Math.floor(trackPoints.length / 2)] 
+        : { lng: 0, lat: 0 };
+
+      const draft: SavedTrack = normalizeTrack({
+        name: 'New Track',
+        startFinish: {
+          centerLngLat: [midPoint.lng, midPoint.lat],
+          bearing: 0,
+          widthMeters: 15
+        },
+        sectors: [],
+        turns: []
+      });
+
+      setTempTrack(draft);
+      setEditorTab('sf');
+      setEditingTarget({ type: 'startFinish' });
+      processLaps(trackPoints, draft);
     }
   };
 
-  const activeGateDef: GateDef | null = tempGateCenter ? {
-    id: 'temp',
-    bearing: tempBearing,
-    line: generateStartFinishGate(tempGateCenter, tempBearing, tempWidth)
-  } : (activeTrack ? {
-    id: activeTrack.id,
-    bearing: activeTrack.bearing,
-    line: generateStartFinishGate(activeTrack.centerLngLat, activeTrack.bearing, activeTrack.widthMeters)
-  } : null);
+  const displayTrack = isEditing ? tempTrack : activeTrack;
 
-  const activeSectors: GateDef[] = (activeTrack?.sectors || []).map(s => ({
-    id: s.id,
-    bearing: s.bearing,
-    line: generateStartFinishGate(s.centerLngLat, s.bearing, s.widthMeters)
-  }));
+  const activeGateDef: GateDef | null = displayTrack ? {
+    id: displayTrack.id,
+    bearing: displayTrack.startFinish.bearing,
+    widthMeters: displayTrack.startFinish.widthMeters,
+    line: generateGateLine(displayTrack.startFinish.centerLngLat, displayTrack.startFinish.bearing, displayTrack.startFinish.widthMeters)
+  } : null;
 
   const visiblePoints = selectedLap !== null 
     ? laps.find(l => l.lapNumber === selectedLap)?.points || []
     : trackPoints;
 
-  const activeMapOffset = isEditing ? { lat: tempOffsetLat, lng: tempOffsetLng } : (activeTrack?.mapOffset || { lat: 0, lng: 0 });
+  const currentLap = selectedLap !== null 
+    ? laps.find(l => l.lapNumber === selectedLap) 
+    : (laps.length > 0 ? laps.reduce((best, l) => (l.lapTimeMs < best.lapTimeMs ? l : best), laps[0]) : null);
+
+  // Turn metrics for the selected lap
+  const turnMetrics = useMemo(() => {
+    if (!displayTrack || !displayTrack.turns || displayTrack.turns.length === 0 || !currentLap) return [];
+    return analyzeLapTurns(currentLap.points, displayTrack.turns, displayTrack.referenceLine);
+  }, [displayTrack, currentLap]);
+
+  const activeMapOffset = displayTrack?.mapOffset || { lat: 0, lng: 0 };
 
   return (
     <div className="flex flex-col h-screen bg-neutral-950 text-white">
@@ -303,11 +356,22 @@ export default function App() {
               <h1 className="text-xl font-bold tracking-tight">R9 Telemetry</h1>
             </div>
             {/* Badge on mobile */}
-            <div className="sm:hidden block">
+            <div className="sm:hidden flex items-center gap-2">
               {activeTab === 'telemetry' && activeTrack && !isEditing && (
-                <span className="px-3 py-1 text-xs font-semibold text-emerald-900 bg-emerald-500 rounded-full cursor-pointer hover:bg-emerald-400 text-center inline-block max-w-[120px] truncate" onClick={() => setActiveTab('config')}>
-                  📍 {activeTrack.name}
-                </span>
+                <>
+                  <span className="px-3 py-1 text-xs font-semibold text-emerald-900 bg-emerald-500 rounded-full cursor-pointer hover:bg-emerald-400 text-center inline-block max-w-[120px] truncate" onClick={() => setActiveTab('config')}>
+                    📍 {activeTrack.name}
+                  </span>
+                  <label className="flex items-center gap-1 text-xs text-neutral-400 cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={showTrackLayout}
+                      onChange={(e) => setShowTrackLayout(e.target.checked)}
+                      className="rounded bg-neutral-800 border-neutral-700 text-emerald-500 focus:ring-0 focus:ring-offset-0 cursor-pointer"
+                    />
+                    <span>Layout</span>
+                  </label>
+                </>
               )}
             </div>
           </div>
@@ -336,20 +400,31 @@ export default function App() {
         
         <div className="flex flex-wrap items-center justify-center lg:justify-end gap-2 w-full lg:w-auto">
           {/* Badge on Desktop */}
-          <div className="hidden sm:block">
+          <div className="hidden sm:flex items-center gap-3">
             {activeTab === 'telemetry' && activeTrack && !isEditing && (
-              <span className="px-3 py-1 text-xs font-semibold text-emerald-900 bg-emerald-500 rounded-full cursor-pointer hover:bg-emerald-400 truncate max-w-[200px] inline-block" onClick={() => setActiveTab('config')}>
-                📍 {activeTrack.name}
-              </span>
+              <>
+                <span className="px-3 py-1 text-xs font-semibold text-emerald-900 bg-emerald-500 rounded-full cursor-pointer hover:bg-emerald-400 truncate max-w-[200px] inline-block" onClick={() => setActiveTab('config')}>
+                  📍 {activeTrack.name}
+                </span>
+                <label className="flex items-center gap-1.5 text-xs text-neutral-300 hover:text-white cursor-pointer select-none bg-neutral-800/80 px-2 py-1 rounded border border-neutral-700">
+                  <input
+                    type="checkbox"
+                    checked={showTrackLayout}
+                    onChange={(e) => setShowTrackLayout(e.target.checked)}
+                    className="rounded bg-neutral-700 border-neutral-600 text-emerald-500 focus:ring-0 focus:ring-offset-0 cursor-pointer"
+                  />
+                  <span>Show Layout</span>
+                </label>
+              </>
             )}
           </div>
-          {activeTab === 'telemetry' && trackPoints.length > 0 && !activeTrack && !isEditing && (
+          {activeTab === 'telemetry' && trackPoints.length > 0 && !isEditing && (
             <button 
               onClick={enterEditMode}
               className="flex items-center gap-2 px-3 py-2 text-sm font-medium transition-colors bg-neutral-800 text-emerald-400 rounded-md hover:bg-neutral-700"
             >
               <Edit2 className="w-4 h-4" />
-              Create Track
+              {activeTrack ? 'Edit Track' : 'Create Track'}
             </button>
           )}
           <input 
@@ -387,26 +462,38 @@ export default function App() {
                 <TrackMap 
                   points={visiblePoints}
                   gateDef={activeGateDef}
-                  sectors={activeSectors}
+                  sectors={displayTrack?.sectors || []}
+                  turns={displayTrack?.turns || []}
+                  referenceLine={displayTrack?.referenceLine || null}
+                  selectedTurnId={selectedTurnId}
+                  showTrackLayout={showTrackLayout}
                   currentTime={currentTime}
                   isEditing={isEditing}
+                  editingTarget={editingTarget}
                   mapOffset={activeMapOffset}
                   focusKey={`${mapFocusKey}_lap_${selectedLap}`}
                   highlightRange={zoomWindow}
                   onMapClick={handleMapClick}
                   onCenterDrag={handleCenterDrag}
+                  onTurnGateDrag={handleTurnGateDrag}
+                  onApexDrag={handleApexDrag}
                 />
                 <div className="absolute p-2 text-xs rounded shadow bg-black/60 top-4 left-4 backdrop-blur-sm pointer-events-none">
-                  <p>{isEditing ? "Drag the green handle to move Start/Finish, or use sliders to rotate." : "Select a lap to isolate it, or click Create Track."}</p>
+                  <p>{isEditing ? "Drag gates/apex on map or use editor tabs to define turns, sectors, and reference line." : "Select a lap to isolate it, or click Edit Track to configure sectors and turns."}</p>
                 </div>
 
-                {isEditing && tempGateCenter && (
+                {isEditing && tempTrack && (
                    <TrackEditor 
-                     bearing={tempBearing}
-                     width={tempWidth}
-                     mapOffset={activeMapOffset}
+                     track={tempTrack}
+                     activeLapPoints={visiblePoints}
+                     selectedLap={currentLap}
+                     laps={laps}
                      isUpdating={!!activeTrack}
-                     onChange={handleEditorChange}
+                     activeTab={editorTab}
+                     onTabChange={setEditorTab}
+                     editingTarget={editingTarget}
+                     onEditingTargetChange={setEditingTarget}
+                     onChange={handleEditorTrackChange}
                      onSave={handleSaveTrack}
                      onCancel={handleCancelEdit}
                    />
@@ -424,21 +511,26 @@ export default function App() {
               </div>
             </div>
 
-            {/* Sidebar (Session History) */}
-            <div className="w-full md:w-80 bg-neutral-900 min-h-[30vh] md:min-h-0 z-20">
+            {/* Sidebar (Session History & Lap/Turn Analytics) */}
+            <div className="w-full md:w-88 bg-neutral-900 min-h-[30vh] md:min-h-0 z-20">
               <SessionSidebar 
                 currentTrackName={activeTrack?.name || null}
+                currentTrack={displayTrack}
                 currentSessionId={currentSessionId}
                 laps={laps}
                 trackPoints={trackPoints}
                 selectedLap={selectedLap}
+                turnMetrics={turnMetrics}
+                selectedTurnId={selectedTurnId}
                 onSelectLap={setSelectedLap}
+                onSelectTurn={setSelectedTurnId}
                 onSelectSession={handleSelectSession}
                 onClearSession={() => {
                   setTrackPoints([]);
                   setLaps([]);
                   setActiveTrack(null);
                   setCurrentSessionId(null);
+                  setSelectedTurnId(null);
                 }}
                 refreshTrigger={refreshTrigger}
               />
@@ -456,7 +548,7 @@ export default function App() {
               setActiveTab('telemetry');
               setActiveTrack(track);
               setIsEditing(false);
-              setTempGateCenter(null);
+              setTempTrack(null);
               processLaps(trackPoints, track);
               setMapFocusKey('track_' + track.id + '_' + Date.now());
             }}
@@ -464,12 +556,10 @@ export default function App() {
               setActiveTab('telemetry');
               setActiveTrack(track);
               setIsEditing(true);
-              setTempGateCenter(track.centerLngLat);
-              setTempBearing(track.bearing);
-              setTempWidth(track.widthMeters);
-              setTempOffsetLat(track.mapOffset?.lat || 0);
-              setTempOffsetLng(track.mapOffset?.lng || 0);
-              processLaps(trackPoints, null, track.centerLngLat, track.bearing, track.widthMeters);
+              setTempTrack(JSON.parse(JSON.stringify(track)));
+              setEditorTab('sf');
+              setEditingTarget({ type: 'startFinish' });
+              processLaps(trackPoints, track);
               setMapFocusKey('edit_' + track.id + '_' + Date.now());
             }}
           />

@@ -7,11 +7,19 @@ React-based Progressive Web App (PWA) designed to visualize, parse, and analyze 
 ## Features
 
 * **Interactive Google Map:** Renders GPS trajectory with color-coded speed gradients.
+* **Full Track Definition Engine:**
+  - **Start/Finish Line:** Geodetic gate with directional arrow and map calibration offset.
+  - **Multi-Split Sectors:** Add, reposition, and calibrate sequential sector timing gates (S1, S2, ..., SN).
+  - **Turns & Cornering Analysis:** Define numbered corners with Entry Gate, Exit Gate, Left/Right direction, and inner curb Apex target pin.
+  - **Reference Line Management:** Upload reference trajectories (JSON/CSV), designate any session lap as the reference line, or delete reference lines.
+* **Lap & Sector Detection:** Powered by Turf.js geospatial math with sub-millisecond interpolated split times and Theoretical Best Lap calculation.
+* **Turn Cornering Analytics:**
+  - Entry speed, Lowest / Apex speed ($v_{\text{min}}$), and Exit speed per corner.
+  - Geodetic distance to curb apex (e.g. `1.2m off apex`).
+  - Apex timing classification (`early`, `mid / geometric`, `late`).
+  - Speed deltas and guidance diagnostics when a reference line is configured; fallback to clean standard statistics when no reference line is present.
 * **Synchronized Telemetry Chart:** Apache ECharts speed-distance curve synced in real time with the map position marker.
-* **Automated Lap Detection:** Powered by Turf.js geospatial math to calculate lap times and sector splits across start/finish gates.
-* **Lap Statistics & Isolation:** Inspect individual lap times, average speeds, minimum corner speeds, and top speeds.
-* **Track Management:** Save and load custom track start/finish coordinates.
-* **Historical Sessions:** Seamlessly connects to the homelab backend to view, edit, and compare historical sessions.
+* **Historical Sessions & Config:** Manage riders, bikes, and track definitions synchronized with the backend.
 
 ---
 

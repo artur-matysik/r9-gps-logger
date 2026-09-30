@@ -10,8 +10,9 @@ AGENTS ignore it until specifically requested.
 
 ## Web app
 - [x] Add log pre-processing (Multi-tier raw/vbo/parsed backend pipeline with IndexedDB client caching)
-- [ ] Add log pre-processing
+- [x] Add log pre-processing
 - [ ] Now one session is always expanded and can be collapsed. It should be collapsable. 
 - [ ] Add additional (collapsable) groupping by date. 
-- [ ] Add full track definition: Turn (by number), Sectors
+- [x] Add full track definition: Turn (by number), Sectors (Full track schema, turns with entry/exit/apex, multi-split sectors, cornering telemetry, and reference line management)
 - [ ] Track can't be edited on mobile (too big modal)
+- [ ] Add per sector and per lap statistics

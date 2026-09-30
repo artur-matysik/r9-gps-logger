@@ -1,6 +1,6 @@
 import { useState, useEffect } from 'react';
 import { Edit2, Trash2, MapPin, Check, Plus } from 'lucide-react';
-import { getSavedTracks, deleteTrack, editTrack } from '../utils/trackManager';
+import { getSavedTracks, fetchRemoteTracks, deleteTrack, editTrack } from '../utils/trackManager';
 import type { SavedTrack } from '../utils/trackManager';
 
 interface ConfigPanelProps {
@@ -13,6 +13,10 @@ export default function ConfigPanel({ onSelectTrack, onEditTrack }: ConfigPanelP
   
   // Tracks state
   const [tracks, setTracks] = useState<SavedTrack[]>(getSavedTracks());
+
+  useEffect(() => {
+    fetchRemoteTracks().then(setTracks);
+  }, []);
 
   // Config state
   const [riders, setRiders] = useState<{id: string, name: string, isDefault: boolean}[]>([]);
@@ -147,8 +151,16 @@ export default function ConfigPanel({ onSelectTrack, onEditTrack }: ConfigPanelP
                       }}
                     >
                       <h3 className="text-sm font-bold text-white">{track.name}</h3>
-                      <p className="text-xs text-neutral-400 mt-1">
-                        {(track.sectors || []).length > 0 ? `${(track.sectors || []).length} Sectors` : '0 Sectors'} 
+                      <p className="text-xs text-neutral-400 mt-1 flex gap-2">
+                        <span>{(track.sectors || []).length} Sectors</span>
+                        <span>•</span>
+                        <span>{(track.turns || []).length} Turns</span>
+                        {track.referenceLine && (
+                          <>
+                            <span>•</span>
+                            <span className="text-sky-400 font-medium">Ref Line</span>
+                          </>
+                        )}
                       </p>
                     </div>
                     <div className="flex items-center gap-1">
