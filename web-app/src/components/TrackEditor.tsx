@@ -1,15 +1,20 @@
-import { useState, useRef } from 'react';
+import { useState, useRef, useMemo } from 'react';
 import type { SavedTrack, TrackSector, TrackTurn, ReferenceLine, ReferencePoint } from '../utils/trackManager';
+import { setTrackReferenceLine, removeTrackReferenceLine } from '../utils/trackManager';
 import type { TrackPoint } from '../utils/telemetryParser';
-import type { Lap } from '../utils/lapTimer';
-import { formatLapTime } from '../utils/lapTimer';
-import { Compass, Route, FileCheck, Trash2, Plus, Upload, Crosshair, Trophy } from 'lucide-react';
+import type { Lap, GateDef } from '../utils/lapTimer';
+import { formatLapTime, generateGateLine, detectLaps } from '../utils/lapTimer';
+import type { SessionMeta } from '../utils/api';
+import { fetchSessionData } from '../utils/api';
+import { Compass, Route, FileCheck, Trash2, Plus, Upload, Crosshair, Trophy, Bike, Loader2 } from 'lucide-react';
 
 interface TrackEditorProps {
   track: SavedTrack;
   activeLapPoints?: TrackPoint[];
   selectedLap?: Lap | null;
   laps?: Lap[];
+  allSessions?: SessionMeta[];
+  activeBikeName?: string | null;
   isUpdating?: boolean;
   activeTab: 'sf' | 'sectors' | 'turns' | 'refLine';
   onTabChange: (tab: 'sf' | 'sectors' | 'turns' | 'refLine') => void;
@@ -34,7 +39,8 @@ export default function TrackEditor({
   track,
   activeLapPoints = [],
   selectedLap,
-  laps = [],
+  allSessions = [],
+  activeBikeName = null,
   isUpdating,
   activeTab,
   onTabChange,
@@ -54,6 +60,12 @@ export default function TrackEditor({
   const [selectedTurnId, setSelectedTurnId] = useState<string>(
     track.turns[0]?.id || ''
   );
+
+  const [selectedBike, setSelectedBike] = useState<string>(activeBikeName || '');
+  const [customBikeInput, setCustomBikeInput] = useState<string>('');
+  const [isAddingCustomBike, setIsAddingCustomBike] = useState<boolean>(false);
+  const [isLoadingFastest, setIsLoadingFastest] = useState<boolean>(false);
+  const [fastestStatusMsg, setFastestStatusMsg] = useState<string>('');
 
   const NUDGE_STEP = 0.000009; // ~1 meter
 
@@ -110,6 +122,7 @@ export default function TrackEditor({
       turnNumber: nextNum,
       name: `Turn ${nextNum}`,
       direction: 'right',
+      enabled: true,
       entryGate: {
         centerLngLat: [baseLngLat[0] + 0.0008 * nextNum, baseLngLat[1] + 0.0008 * nextNum],
         bearing: (track.startFinish.bearing + 45) % 360,
@@ -143,6 +156,113 @@ export default function TrackEditor({
   };
 
   // 4. Reference Line Management
+  const allRefLines: ReferenceLine[] = useMemo(() => {
+    return (track.referenceLines && track.referenceLines.length > 0)
+      ? track.referenceLines
+      : (track.referenceLine ? [track.referenceLine] : []);
+  }, [track.referenceLines, track.referenceLine]);
+
+  const availableBikes = useMemo(() => {
+    const set = new Set<string>();
+    if (activeBikeName && activeBikeName.trim()) set.add(activeBikeName.trim());
+    (allSessions || []).forEach(s => {
+      if (s.bike_name && s.bike_name.trim()) set.add(s.bike_name.trim());
+    });
+    allRefLines.forEach(r => {
+      if (r.bikeName && r.bikeName.trim()) set.add(r.bikeName.trim());
+    });
+    return Array.from(set);
+  }, [allSessions, allRefLines, activeBikeName]);
+
+  // Candidates among all sessions
+  const candidateSessions = useMemo(() => {
+    if (!allSessions || allSessions.length === 0) return [];
+    const withLaps = allSessions.filter(s => s.best_lap_time && s.best_lap_time > 0);
+    const trackMatched = withLaps.filter(s => s.track_name && s.track_name.toLowerCase() === track.name.toLowerCase());
+    return trackMatched.length > 0 ? trackMatched : withLaps;
+  }, [allSessions, track.name]);
+
+  // All-time fastest session across all logged sessions
+  const allTimeFastestSession = useMemo(() => {
+    if (candidateSessions.length === 0) return null;
+    return candidateSessions.reduce((best, s) => {
+      if (!best) return s;
+      return (s.best_lap_time || Infinity) < (best.best_lap_time || Infinity) ? s : best;
+    }, null as SessionMeta | null);
+  }, [candidateSessions]);
+
+  // Bike-specific fastest session
+  const bikeFastestSession = useMemo(() => {
+    if (!selectedBike || candidateSessions.length === 0) return null;
+    const forBike = candidateSessions.filter(s => s.bike_name?.toLowerCase() === selectedBike.toLowerCase());
+    if (forBike.length === 0) return null;
+    return forBike.reduce((best, s) => {
+      if (!best) return s;
+      return (s.best_lap_time || Infinity) < (best.best_lap_time || Infinity) ? s : best;
+    }, null as SessionMeta | null);
+  }, [candidateSessions, selectedBike]);
+
+  // Set reference line from a historical session
+  const handleSetSessionAsReference = async (sessionMeta: SessionMeta, bikeToAssign?: string | null) => {
+    try {
+      setIsLoadingFastest(true);
+      setFastestStatusMsg(`Fetching session data for ${sessionMeta.original_filename || sessionMeta.id}...`);
+
+      const rawPoints = await fetchSessionData(sessionMeta.id);
+      if (!rawPoints || rawPoints.length < 10) {
+        alert("Unable to load trajectory points for this session.");
+        return;
+      }
+
+      setFastestStatusMsg("Detecting laps through start/finish gate...");
+      const sfGate: GateDef = {
+        id: 'sf',
+        line: generateGateLine(track.startFinish.centerLngLat, track.startFinish.bearing, track.startFinish.widthMeters),
+        bearing: track.startFinish.bearing,
+        widthMeters: track.startFinish.widthMeters
+      };
+      const detectedLaps = detectLaps(rawPoints, sfGate);
+      const valid = detectedLaps.filter(
+        l => l.lapTimeMs > 0 && l.points.length > 5 && l.lapNumber > 0 && l.lapType !== 'pre-lap' && l.lapType !== 'post-lap'
+      );
+      if (valid.length === 0) {
+        alert("No valid laps detected in that session with current start/finish gate.");
+        return;
+      }
+
+      const bestLap = valid.reduce((best, l) => (l.lapTimeMs < best.lapTimeMs ? l : best), valid[0]);
+
+      const refPoints: ReferencePoint[] = bestLap.points.map(p => ({
+        lat: p.lat,
+        lng: p.lng,
+        speedKmH: p.speedKmH
+      }));
+
+      const assignedBike = bikeToAssign !== undefined ? bikeToAssign : (selectedBike || sessionMeta.bike_name || null);
+
+      const newRef: ReferenceLine = {
+        id: `ref_${Date.now()}`,
+        name: `${assignedBike ? assignedBike + ' ' : ''}Fastest Lap (L${bestLap.lapNumber} - ${formatLapTime(bestLap.lapTimeMs)})`,
+        bikeName: assignedBike,
+        sessionId: sessionMeta.id,
+        lapNumber: bestLap.lapNumber,
+        lapTimeMs: bestLap.lapTimeMs,
+        createdAt: new Date().toISOString(),
+        points: refPoints
+      };
+
+      const updated = setTrackReferenceLine(track, newRef);
+      onChange(updated);
+      alert(`Lap ${bestLap.lapNumber} (${formatLapTime(bestLap.lapTimeMs)}) set as reference line for ${assignedBike || 'All Bikes'}!`);
+    } catch (err: any) {
+      console.error("Error setting session as reference", err);
+      alert(`Failed to set session as reference: ${err?.message || err}`);
+    } finally {
+      setIsLoadingFastest(false);
+      setFastestStatusMsg('');
+    }
+  };
+
   const handleSetLapAsReference = (lapToUse: Lap) => {
     if (!lapToUse || !lapToUse.points || lapToUse.points.length < 5) {
       alert("No valid lap trajectory points available.");
@@ -154,22 +274,46 @@ export default function TrackEditor({
       speedKmH: p.speedKmH
     }));
 
+    const assignedBike = selectedBike || activeBikeName || null;
+
     const refLine: ReferenceLine = {
       id: `ref_${Date.now()}`,
-      name: `Lap ${lapToUse.lapNumber} Reference (${formatLapTime(lapToUse.lapTimeMs)})`,
+      name: `${assignedBike ? assignedBike + ' ' : ''}Lap ${lapToUse.lapNumber} (${formatLapTime(lapToUse.lapTimeMs)})`,
+      bikeName: assignedBike,
+      lapNumber: lapToUse.lapNumber,
       lapTimeMs: lapToUse.lapTimeMs,
       createdAt: new Date().toISOString(),
       points: refPoints
     };
 
-    onChange({ ...track, referenceLine: refLine });
-    alert(`Lap ${lapToUse.lapNumber} set as the reference line!`);
+    const updated = setTrackReferenceLine(track, refLine);
+    onChange(updated);
+    alert(`Lap ${lapToUse.lapNumber} set as reference line for ${assignedBike || 'All Bikes'}!`);
   };
 
-  const handleDeleteReferenceLine = () => {
-    if (confirm("Delete the reference line for this track?")) {
-      onChange({ ...track, referenceLine: null });
-    }
+  const handleDeleteSpecificReferenceLine = (refId: string) => {
+    const updated = removeTrackReferenceLine(track, refId);
+    onChange(updated);
+  };
+
+  const handleSetTrajectoryAsReference = () => {
+    if (activeLapPoints.length < 5) return;
+    const refPoints: ReferencePoint[] = activeLapPoints.map(p => ({
+      lat: p.lat,
+      lng: p.lng,
+      speedKmH: p.speedKmH
+    }));
+    const assignedBike = selectedBike || activeBikeName || null;
+    const refLine: ReferenceLine = {
+      id: `ref_${Date.now()}`,
+      name: `${assignedBike ? assignedBike + ' ' : ''}Session Trajectory`,
+      bikeName: assignedBike,
+      createdAt: new Date().toISOString(),
+      points: refPoints
+    };
+    const updated = setTrackReferenceLine(track, refLine);
+    onChange(updated);
+    alert(`Session trajectory set as reference line for ${assignedBike || 'All Bikes'}!`);
   };
 
   const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -223,15 +367,18 @@ export default function TrackEditor({
           return;
         }
 
+        const assignedBike = selectedBike || null;
         const newRef: ReferenceLine = {
           id: `ref_${Date.now()}`,
-          name: file.name.replace(/\.[^/.]+$/, ""),
+          name: `${assignedBike ? assignedBike + ' ' : ''}${file.name.replace(/\.[^/.]+$/, "")}`,
+          bikeName: assignedBike,
           createdAt: new Date().toISOString(),
           points
         };
 
-        onChange({ ...track, referenceLine: newRef });
-        alert(`Successfully imported reference line with ${points.length} points!`);
+        const updated = setTrackReferenceLine(track, newRef);
+        onChange(updated);
+        alert(`Successfully imported reference line with ${points.length} points for ${assignedBike || 'All Bikes'}!`);
       } catch (err) {
         console.error("Failed to parse reference file", err);
         alert("Failed to parse reference line file. Please ensure it is valid JSON or CSV.");
@@ -243,11 +390,6 @@ export default function TrackEditor({
   const activeSector = track.sectors.find(s => s.id === selectedSectorId) || track.sectors[0];
   const activeTurn = track.turns.find(t => t.id === selectedTurnId) || track.turns[0];
 
-  // Find fastest lap across all session laps
-  const validLaps = (laps || []).filter(l => l.lapTimeMs > 0);
-  const fastestLap = validLaps.length > 0
-    ? validLaps.reduce((best, l) => (l.lapTimeMs < best.lapTimeMs ? l : best), validLaps[0])
-    : null;
 
   return (
     <div className="absolute top-4 right-4 w-84 bg-neutral-900 border border-neutral-700 rounded-xl shadow-2xl p-4 text-white z-20 backdrop-blur-md bg-opacity-95 flex flex-col max-h-[90vh] overflow-hidden">
@@ -490,18 +632,25 @@ export default function TrackEditor({
             ) : (
               <div className="space-y-2">
                 <div className="flex gap-1 overflow-x-auto pb-1">
-                  {track.turns.map(turn => (
-                    <button
-                      key={turn.id}
-                      onClick={() => {
-                        setSelectedTurnId(turn.id);
-                        onEditingTargetChange({ type: 'turn', turnId: turn.id, element: 'apex' });
-                      }}
-                      className={`px-3 py-1 rounded font-medium whitespace-nowrap transition-colors ${selectedTurnId === turn.id ? 'bg-purple-600 text-white font-bold' : 'bg-neutral-800 text-neutral-400 hover:text-white'}`}
-                    >
-                      T{turn.turnNumber} ({turn.direction === 'left' ? 'L' : 'R'})
-                    </button>
-                  ))}
+                  {track.turns.map(turn => {
+                    const isTurnDisabled = turn.enabled === false;
+                    return (
+                      <button
+                        key={turn.id}
+                        onClick={() => {
+                          setSelectedTurnId(turn.id);
+                          onEditingTargetChange({ type: 'turn', turnId: turn.id, element: 'apex' });
+                        }}
+                        className={`px-3 py-1 rounded font-medium whitespace-nowrap transition-colors ${
+                          selectedTurnId === turn.id 
+                            ? (isTurnDisabled ? 'bg-neutral-700 text-white font-bold ring-1 ring-neutral-500' : 'bg-purple-600 text-white font-bold') 
+                            : (isTurnDisabled ? 'bg-neutral-900/60 text-neutral-500 line-through' : 'bg-neutral-800 text-neutral-400 hover:text-white')
+                        }`}
+                      >
+                        T{turn.turnNumber} ({turn.direction === 'left' ? 'L' : 'R'}){isTurnDisabled ? ' (off)' : ''}
+                      </button>
+                    );
+                  })}
                 </div>
 
                 {activeTurn && (
@@ -536,6 +685,22 @@ export default function TrackEditor({
                         <Trash2 className="w-4 h-4" />
                       </button>
                     </div>
+
+                    {/* Enable / Disable in Analysis Toggle */}
+                    <label className="flex items-center justify-between text-xs text-neutral-300 cursor-pointer bg-neutral-900/90 px-3 py-2 rounded border border-neutral-800 hover:border-neutral-700 select-none transition-colors">
+                      <div className="flex items-center gap-2">
+                        <input
+                          type="checkbox"
+                          checked={activeTurn.enabled !== false}
+                          onChange={(e) => handleUpdateTurn(activeTurn.id, { enabled: e.target.checked })}
+                          className="rounded border-neutral-700 bg-neutral-800 text-purple-600 focus:ring-purple-500 w-4 h-4 cursor-pointer"
+                        />
+                        <span className="font-medium">Include in Turn Analysis & Navigation</span>
+                      </div>
+                      <span className={`text-[10px] font-semibold px-1.5 py-0.5 rounded ${activeTurn.enabled !== false ? 'bg-emerald-950 text-emerald-300 border border-emerald-800/40' : 'bg-neutral-800 text-neutral-400'}`}>
+                        {activeTurn.enabled !== false ? 'Active' : 'Disabled'}
+                      </span>
+                    </label>
 
                     {/* Turn Element Sub-selector */}
                     <div className="grid grid-cols-3 gap-1 bg-neutral-900 p-1 rounded border border-neutral-800 text-center font-semibold">
@@ -647,82 +812,258 @@ export default function TrackEditor({
 
         {/* TAB 4: REFERENCE LINE */}
         {activeTab === 'refLine' && (
-          <div className="space-y-3">
-            <div className="bg-neutral-950 p-3 rounded-lg border border-neutral-800">
-              <h4 className="font-bold text-neutral-300 mb-2 flex items-center gap-1.5">
-                <FileCheck className="w-4 h-4 text-sky-400" />
-                Active Reference Line
-              </h4>
-              
-              {track.referenceLine ? (
-                <div className="space-y-2">
-                  <div className="bg-neutral-900 p-2.5 rounded border border-neutral-800 text-xs">
-                    <div className="font-semibold text-sky-300">{track.referenceLine.name}</div>
-                    <div className="text-[11px] text-neutral-400 mt-1 flex justify-between">
-                      <span>Points: {track.referenceLine.points.length}</span>
-                      <span>Created: {new Date(track.referenceLine.createdAt).toLocaleDateString()}</span>
-                    </div>
-                  </div>
+          <div className="space-y-3.5">
+            {/* 1. Target Bike Selector */}
+            <div className="bg-neutral-950 p-2.5 rounded-lg border border-neutral-800 space-y-2">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-bold text-neutral-300 flex items-center gap-1.5">
+                  <Bike className="w-3.5 h-3.5 text-sky-400" />
+                  Target Bike for Line:
+                </span>
+                {selectedBike && (
                   <button
-                    onClick={handleDeleteReferenceLine}
-                    className="w-full py-1.5 text-xs text-red-400 hover:text-red-300 hover:bg-neutral-800 rounded border border-red-500/20 transition-colors flex items-center justify-center gap-1.5"
+                    type="button"
+                    onClick={() => setSelectedBike('')}
+                    className="text-[10px] text-neutral-400 hover:text-white underline"
                   >
-                    <Trash2 className="w-3.5 h-3.5" /> Remove Reference Line
+                    Clear (General)
                   </button>
-                </div>
-              ) : (
+                )}
+              </div>
+
+              <div className="flex flex-wrap gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setSelectedBike('')}
+                  className={`text-[10px] px-2 py-1 rounded font-medium transition-colors ${
+                    !selectedBike ? 'bg-sky-600 text-white font-bold' : 'bg-neutral-800 text-neutral-400 hover:text-white'
+                  }`}
+                >
+                  General (All)
+                </button>
+                {availableBikes.map(b => (
+                  <button
+                    key={b}
+                    type="button"
+                    onClick={() => setSelectedBike(b)}
+                    className={`text-[10px] px-2 py-1 rounded font-medium flex items-center gap-1 transition-colors ${
+                      selectedBike.toLowerCase() === b.toLowerCase() ? 'bg-sky-600 text-white font-bold' : 'bg-neutral-800 text-neutral-300 hover:text-white'
+                    }`}
+                  >
+                    <Bike className="w-2.5 h-2.5" />
+                    {b}
+                  </button>
+                ))}
+                {!isAddingCustomBike ? (
+                  <button
+                    type="button"
+                    onClick={() => setIsAddingCustomBike(true)}
+                    className="text-[10px] px-2 py-1 rounded bg-neutral-900 border border-dashed border-neutral-700 text-neutral-400 hover:text-white flex items-center gap-1"
+                  >
+                    <Plus className="w-2.5 h-2.5" /> Custom
+                  </button>
+                ) : (
+                  <div className="flex items-center gap-1 w-full mt-1">
+                    <input
+                      type="text"
+                      placeholder="Bike name (e.g. Yamaha R9)"
+                      value={customBikeInput}
+                      onChange={e => setCustomBikeInput(e.target.value)}
+                      className="flex-1 bg-neutral-900 border border-neutral-700 text-xs px-2 py-1 rounded text-white focus:outline-none focus:border-sky-500"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (customBikeInput.trim()) {
+                          setSelectedBike(customBikeInput.trim());
+                          setCustomBikeInput('');
+                          setIsAddingCustomBike(false);
+                        }
+                      }}
+                      className="px-2 py-1 bg-sky-600 hover:bg-sky-500 text-white text-xs rounded font-medium"
+                    >
+                      Set
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setCustomBikeInput('');
+                        setIsAddingCustomBike(false);
+                      }}
+                      className="px-2 py-1 bg-neutral-800 text-neutral-400 hover:text-white text-xs rounded"
+                    >
+                      ✕
+                    </button>
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {/* 2. Active / Saved Reference Lines */}
+            <div className="bg-neutral-950 p-2.5 rounded-lg border border-neutral-800 space-y-2">
+              <h4 className="font-bold text-xs uppercase tracking-wider text-neutral-400 flex items-center justify-between">
+                <span className="flex items-center gap-1.5">
+                  <FileCheck className="w-3.5 h-3.5 text-sky-400" />
+                  Saved Lines ({allRefLines.length})
+                </span>
+              </h4>
+
+              {allRefLines.length === 0 ? (
                 <p className="text-neutral-500 text-xs py-2 text-center">
-                  No reference line configured for this track. Real-time guidance and comparison vs reference are currently disabled.
+                  No reference lines configured for this track yet.
                 </p>
+              ) : (
+                <div className="space-y-1.5 max-h-40 overflow-y-auto pr-1">
+                  {allRefLines.map((ref) => {
+                    const isForSelectedBike = selectedBike
+                      ? ref.bikeName?.toLowerCase() === selectedBike.toLowerCase()
+                      : !ref.bikeName;
+
+                    return (
+                      <div
+                        key={ref.id}
+                        className={`p-2 rounded border text-xs flex items-center justify-between gap-2 transition-colors ${
+                          isForSelectedBike
+                            ? 'bg-sky-950/40 border-sky-600/40'
+                            : 'bg-neutral-900 border-neutral-800'
+                        }`}
+                      >
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-1.5 mb-0.5">
+                            <span className={`text-[9px] font-bold px-1.5 py-0.2 rounded uppercase ${
+                              ref.bikeName ? 'bg-indigo-950 text-indigo-300 border border-indigo-700/50' : 'bg-neutral-800 text-neutral-300'
+                            }`}>
+                              {ref.bikeName || 'General'}
+                            </span>
+                            {isForSelectedBike && (
+                              <span className="text-[9px] bg-sky-900 text-sky-200 px-1 rounded">Selected</span>
+                            )}
+                          </div>
+                          <div className="font-semibold text-neutral-200 truncate text-[11px]">{ref.name}</div>
+                          <div className="text-[10px] text-neutral-400 flex items-center gap-2 mt-0.5 font-mono">
+                            {ref.lapTimeMs && <span className="text-emerald-400">{formatLapTime(ref.lapTimeMs)}</span>}
+                            <span>{ref.points.length} pts</span>
+                            <span>{new Date(ref.createdAt).toLocaleDateString()}</span>
+                          </div>
+                        </div>
+
+                        <button
+                          type="button"
+                          onClick={() => handleDeleteSpecificReferenceLine(ref.id)}
+                          className="p-1.5 text-neutral-500 hover:text-red-400 hover:bg-neutral-800 rounded transition-colors flex-shrink-0"
+                          title="Delete reference line"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
               )}
             </div>
 
+            {/* 3. Assign / Replace Reference Line Options */}
             <div className="space-y-2">
-              {/* Fastest Lap Button */}
-              {fastestLap && (
+              <span className="text-[11px] font-semibold text-neutral-400 uppercase tracking-wider block">
+                Set Reference Line {selectedBike ? `for ${selectedBike}` : '(General)'}:
+              </span>
+
+              {/* Status / Loading indicator */}
+              {isLoadingFastest && (
+                <div className="flex items-center gap-2 p-2.5 bg-neutral-950 border border-sky-500/30 rounded-lg text-xs text-sky-300">
+                  <Loader2 className="w-4 h-4 animate-spin text-sky-400 flex-shrink-0" />
+                  <span className="truncate">{fastestStatusMsg || 'Extracting reference line...'}</span>
+                </div>
+              )}
+
+              {/* A. All-Time Fastest Lap across all sessions */}
+              {allTimeFastestSession && (
                 <button
-                  onClick={() => handleSetLapAsReference(fastestLap)}
-                  className="w-full flex items-center justify-center gap-2 bg-emerald-600 hover:bg-emerald-500 text-white p-2.5 rounded-lg font-bold transition-colors shadow-lg shadow-emerald-950/40"
+                  type="button"
+                  disabled={isLoadingFastest}
+                  onClick={() => handleSetSessionAsReference(allTimeFastestSession, selectedBike || allTimeFastestSession.bike_name || null)}
+                  className="w-full flex items-center justify-between p-2 rounded-lg bg-gradient-to-r from-amber-600/30 to-amber-700/20 hover:from-amber-600/40 hover:to-amber-700/30 border border-amber-500/40 text-left transition-all group disabled:opacity-50"
                 >
-                  <Trophy className="w-4 h-4 text-amber-300" />
-                  Use Fastest Lap as Reference (Lap {fastestLap.lapNumber} - {formatLapTime(fastestLap.lapTimeMs)})
+                  <div className="flex items-center gap-2">
+                    <div className="w-6 h-6 rounded-full bg-amber-500/20 flex items-center justify-center text-amber-400 flex-shrink-0">
+                      <Trophy className="w-3.5 h-3.5 text-amber-300" />
+                    </div>
+                    <div className="min-w-0">
+                      <div className="text-xs font-bold text-amber-200 truncate">
+                        All-Time Fastest Lap (All Sessions)
+                      </div>
+                      <div className="text-[10px] text-amber-300/80 font-mono mt-0.5 truncate">
+                        {allTimeFastestSession.best_lap_time ? formatLapTime(allTimeFastestSession.best_lap_time) : 'Best'} • {new Date(allTimeFastestSession.start_time).toLocaleDateString()} {allTimeFastestSession.bike_name ? `• ${allTimeFastestSession.bike_name}` : ''}
+                      </div>
+                    </div>
+                  </div>
+                  <span className="text-[10px] font-bold uppercase bg-amber-500/30 text-amber-200 px-2 py-0.5 rounded group-hover:bg-amber-500 group-hover:text-black transition-colors flex-shrink-0">
+                    Use
+                  </span>
                 </button>
               )}
 
-              {/* Selected Lap Button */}
-              {selectedLap && (!fastestLap || selectedLap.lapNumber !== fastestLap.lapNumber) && (
+              {/* B. Fastest Lap for selected bike (if different from all-time fastest) */}
+              {bikeFastestSession && bikeFastestSession.id !== allTimeFastestSession?.id && (
                 <button
+                  type="button"
+                  disabled={isLoadingFastest}
+                  onClick={() => handleSetSessionAsReference(bikeFastestSession, selectedBike)}
+                  className="w-full flex items-center justify-between p-2 rounded-lg bg-gradient-to-r from-indigo-600/30 to-indigo-700/20 hover:from-indigo-600/40 hover:to-indigo-700/30 border border-indigo-500/40 text-left transition-all group disabled:opacity-50"
+                >
+                  <div className="flex items-center gap-2">
+                    <div className="w-6 h-6 rounded-full bg-indigo-500/20 flex items-center justify-center text-indigo-400 flex-shrink-0">
+                      <Bike className="w-3.5 h-3.5 text-indigo-300" />
+                    </div>
+                    <div className="min-w-0">
+                      <div className="text-xs font-bold text-indigo-200 truncate">
+                        Fastest for {selectedBike} (All Sessions)
+                      </div>
+                      <div className="text-[10px] text-indigo-300/80 font-mono mt-0.5 truncate">
+                        {bikeFastestSession.best_lap_time ? formatLapTime(bikeFastestSession.best_lap_time) : 'Best'} • {new Date(bikeFastestSession.start_time).toLocaleDateString()}
+                      </div>
+                    </div>
+                  </div>
+                  <span className="text-[10px] font-bold uppercase bg-indigo-500/30 text-indigo-200 px-2 py-0.5 rounded group-hover:bg-indigo-500 group-hover:text-black transition-colors flex-shrink-0">
+                    Use
+                  </span>
+                </button>
+              )}
+
+              {/* C. Currently Selected Lap */}
+              {selectedLap && (
+                <button
+                  type="button"
+                  disabled={isLoadingFastest}
                   onClick={() => handleSetLapAsReference(selectedLap)}
-                  className="w-full flex items-center justify-center gap-2 bg-neutral-800 hover:bg-neutral-700 text-sky-300 border border-neutral-700 p-2.5 rounded-lg font-medium transition-colors"
+                  className="w-full flex items-center justify-between p-2 rounded-lg bg-neutral-800 hover:bg-neutral-750 border border-neutral-700 text-left transition-colors disabled:opacity-50"
                 >
-                  <Compass className="w-4 h-4" /> Use Selected Lap {selectedLap.lapNumber} as Reference
+                  <div className="flex items-center gap-2">
+                    <Compass className="w-3.5 h-3.5 text-sky-400 flex-shrink-0" />
+                    <div>
+                      <div className="text-xs font-medium text-neutral-200">Current Selected Lap</div>
+                      <div className="text-[10px] text-neutral-400 font-mono">
+                        Lap {selectedLap.lapNumber} • {formatLapTime(selectedLap.lapTimeMs)}
+                      </div>
+                    </div>
+                  </div>
+                  <span className="text-[10px] text-sky-400 font-medium">Use</span>
                 </button>
               )}
 
-              {/* Trajectory Fallback Button (when no laps detected yet) */}
-              {!fastestLap && !selectedLap && activeLapPoints.length > 5 && (
+              {/* D. Current Trajectory Fallback */}
+              {!selectedLap && activeLapPoints.length > 5 && (
                 <button
-                  onClick={() => {
-                    const refPoints: ReferencePoint[] = activeLapPoints.map(p => ({
-                      lat: p.lat,
-                      lng: p.lng,
-                      speedKmH: p.speedKmH
-                    }));
-                    const refLine: ReferenceLine = {
-                      id: `ref_${Date.now()}`,
-                      name: 'Session Trajectory Reference',
-                      createdAt: new Date().toISOString(),
-                      points: refPoints
-                    };
-                    onChange({ ...track, referenceLine: refLine });
-                    alert('Session trajectory set as reference line!');
-                  }}
-                  className="w-full flex items-center justify-center gap-2 bg-neutral-800 hover:bg-neutral-700 text-sky-300 border border-neutral-700 p-2.5 rounded-lg font-medium transition-colors"
+                  type="button"
+                  disabled={isLoadingFastest}
+                  onClick={handleSetTrajectoryAsReference}
+                  className="w-full flex items-center justify-center gap-2 bg-neutral-800 hover:bg-neutral-700 text-sky-300 border border-neutral-700 p-2 rounded-lg font-medium transition-colors text-xs"
                 >
-                  <Compass className="w-4 h-4" /> Use Current Trajectory as Reference
+                  <Compass className="w-3.5 h-3.5" /> Use Current Trajectory as Reference
                 </button>
               )}
 
+              {/* F. Upload File */}
               <input
                 type="file"
                 accept=".json,.csv"
@@ -731,10 +1072,12 @@ export default function TrackEditor({
                 className="hidden"
               />
               <button
+                type="button"
+                disabled={isLoadingFastest}
                 onClick={() => refFileInputRef.current?.click()}
-                className="w-full flex items-center justify-center gap-2 bg-neutral-800 hover:bg-neutral-700 text-neutral-200 border border-neutral-700 p-2.5 rounded-lg font-medium transition-colors"
+                className="w-full flex items-center justify-center gap-2 bg-neutral-800 hover:bg-neutral-700 text-neutral-300 border border-neutral-700 p-2 rounded-lg font-medium transition-colors text-xs"
               >
-                <Upload className="w-4 h-4" /> Upload Reference File (.json, .csv)
+                <Upload className="w-3.5 h-3.5" /> Import File (.json, .csv)
               </button>
             </div>
           </div>

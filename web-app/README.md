@@ -6,20 +6,44 @@ React-based Progressive Web App (PWA) designed to visualize, parse, and analyze 
 
 ## Features
 
-* **Interactive Google Map:** Renders GPS trajectory with color-coded speed gradients.
+* **Expanded Top Navigation & Compact Mobile-Friendly Header:**
+  - **Laps:** Full-session GPS trajectory map, sector/turn overlays, and real-time synchronized ECharts speed curves.
+  - **Turns:** Dedicated cornering dashboard with dropdown turn selector, maximal available map auto-zoom tightly framing the corner, session-focused corner telemetry (entry speed, midpoint speed, lowest speed $v_{\text{min}}$ / apex, exit speed), and clean lap-by-lap comparison table (lap, entry, slowest, exit).
+  - **Sectors:** Multi-sector split timing matrix, theoretical best lap calculation, and sector entry/exit/min/top speed analysis.
+  - **Statistics & Config:** Overall rider and track aggregations, hardware configurations, and track management. Track editing and creation are initiated strictly through Config.
+  - **Compact Header Controls:** Small icon upload button positioned between app title and track name; "Edit Track" removed from the main panel to streamline mobile and desktop viewport real estate.
+* **Hierarchical Sessions History Sidebar & Complete Lap Detection:**
+  - **Track & Rider Dropdown Filters:** Fast `<select>` menus for filtering by track or rider, enforced both via backend query API and reactive client-side filtering.
+  - **Chronological Time Ordering:** Days and sessions ordered with the most recent first.
+  - **Two-Level Collapsible Hierarchy:** Grouped by collapsible Day headers (e.g. `> 2026-09-27`), each containing collapsible sessions by start time (`> 12:15`, `> 11:15`).
+  - **Pre-Lap & Post-Lap Tracking:** Unified session tracking with exactly one out-lap (`Pre-Lap`, from start of logging to the first Start/Finish crossing) and one in-lap (`Post-Lap`, from final S/F crossing to session completion) alongside numbered competition laps, eliminating false fragmented stints from pit lane or slow warm-ups.
+  - **Laps-Only Focus:** Clean session view showing Pre-Lap, timed laps, and Post-Lap with lap duration, best lap badge (strictly reserved for closed laps), top/avg speeds, and synchronized per-lap color badges; redundant sector/turn tabs and scope buttons removed.
+  - Automatically loads the last session by default when launching the application.
+  - Optimized mobile map centering with adaptive padding and smooth auto-scroll to map on lap selection.
+  - **Show Layout Toggle:** Checkbox toggle present across all relevant telemetry views (`Laps`, `Turns`, `Sectors`) to easily show or hide gate overlays.
 * **Full Track Definition Engine:**
   - **Start/Finish Line:** Geodetic gate with directional arrow and map calibration offset.
-  - **Multi-Split Sectors:** Add, reposition, and calibrate sequential sector timing gates (S1, S2, ..., SN).
-  - **Turns & Cornering Analysis:** Define numbered corners with Entry Gate, Exit Gate, Left/Right direction, and inner curb Apex target pin.
-  - **Reference Line Management:** Upload reference trajectories (JSON/CSV), designate any session lap as the reference line, or delete reference lines.
+  - **Multi-Split Sectors:** Add, reposition, and calibrate sequential sector timing gates (S1, S2, ..., SN) linked directly to turn boundaries.
+  - **Turns & Cornering Analysis:** Define numbered corners with Entry Gate, Exit Gate, Left/Right direction, and inner curb Apex target pin. Includes the option to enable or disable individual corners in analysis and navigation.
+  - **Reference Line Management with Bike Separation:** Store reference lines categorized by motorcycle (`bikeName`), suggest using the all-time fastest lap across all logged sessions, upload reference trajectories (JSON/CSV), designate any session lap as reference, or delete lines individually.
 * **Lap & Sector Detection:** Powered by Turf.js geospatial math with sub-millisecond interpolated split times and Theoretical Best Lap calculation.
-* **Turn Cornering Analytics:**
-  - Entry speed, Lowest / Apex speed ($v_{\text{min}}$), and Exit speed per corner.
-  - Geodetic distance to curb apex (e.g. `1.2m off apex`).
-  - Apex timing classification (`early`, `mid / geometric`, `late`).
-  - Speed deltas and guidance diagnostics when a reference line is configured; fallback to clean standard statistics when no reference line is present.
+* **Turn Cornering Analytics & Coaching:**
+  - Entry speed, Midpoint speed, Lowest / Apex speed ($v_{\text{min}}$), and Exit speed per corner.
+  - Speed deltas and guidance alerts focused strictly on entry speed and exit speed deltas vs reference line; fallback to clean standard statistics when no reference line is present.
+  - Lap-by-lap comparison table filtered strictly to enabled turns with columns for Lap, Entry, Slowest ($v_{\text{min}}$), and Exit.
 * **Synchronized Telemetry Chart:** Apache ECharts speed-distance curve synced in real time with the map position marker.
-* **Historical Sessions & Config:** Manage riders, bikes, and track definitions synchronized with the backend.
+* **Display Options & Line Styling Customization:**
+  - **Laps by Color:** Dynamically calculates distinct, vibrant colors across the 360° color wheel for any number of laps using golden angle distribution, matching map paths and chart curves 1:1.
+  - **Remove Pit (Non-Riding) Time:** Automatically detects stationary pit stops or data breaks (configurable minimum moving speed, default 10 km/h) and collapses multi-minute flat gaps down to compact stint transitions, maximizing chart visibility for riding stints.
+  - **Trajectory Line Width:** Configurable rider GPS line thickness (1–10 px, default 4 px).
+  - **Reference Line Styling:** Full customization of the ideal reference line on the satellite map:
+    - **Color:** Color picker + hex input + quick swatches (Default white `#ffffff` for contrast against colorful lap lines, Cyan `#38bdf8`, Amber `#fbbf24`).
+    - **Style:** Toggle between dashed (`- - - Dashed`) and solid (`─── Solid`) stroke rendering.
+    - **Width:** Thickness (1–10 px, default 3 px).
+    - **Transparency / Opacity:** Transparency slider (10% to 100%, default 90%).
+  - **Single Lap Full-Width Rescaling:** Selecting any individual lap expands its speed curve across 100% of the chart width with auto-adjusted data bounds.
+  - Settings persist in browser `localStorage`.
+* **Historical Sessions & Config:** Manage riders, bikes, display preferences, and track definitions synchronized with the backend.
 
 ---
 
@@ -58,9 +82,30 @@ React-based Progressive Web App (PWA) designed to visualize, parse, and analyze 
 
 ---
 
-## Production Deployment (Docker)
+## Production Deployment
 
-The web app is containerized using NGINX and Docker Compose:
+### 1. Automated Deployment via `deploy.ps1` (Recommended)
+
+From a Windows PowerShell terminal, run the automated deployment script located in `web-app/`:
+
+```powershell
+cd web-app
+.\deploy.ps1
+```
+
+The script automates the complete production deployment pipeline:
+1. **Frontend Build:** Runs `npm run build` to type-check and generate optimized production assets in `dist/`.
+2. **Artifact Transfer:** Securely transfers `dist/`, `docker-compose.yml`, and `nginx.conf` to the remote server via `scp`.
+3. **Backend Transfer:** Transfers `backend/src/`, `package.json`, and `tsconfig.json` to the server.
+4. **Container Rebuild:** Rebuilds and recreates Docker containers remotely via `ssh`:
+   ```bash
+   chmod -R a+rX ~/r9-gps-logger/web-app/dist && cd ~/r9-gps-logger/web-app && docker compose up -d --build --force-recreate
+   ```
+5. **Live Verification:** Confirms service availability over the secure Tailscale HTTPS funnel.
+
+### 2. Manual Docker Deployment
+
+Alternatively, to build and start both services directly on the host server:
 
 ```bash
 cd web-app

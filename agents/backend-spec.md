@@ -30,7 +30,7 @@ When a log file is uploaded (via multipart `/api/sessions/upload` or streamed `/
   * Streams incoming request directly to `data/sessions/raw/` via `fs.createWriteStream`.
   * Generates standardized VBO and pre-parsed JSON upon write completion.
   * Returns `200 OK` with JSON metadata on success.
-* `GET /api/sessions`: Returns list of all session metadata objects.
+* `GET /api/sessions`: Returns list of all session metadata objects, with optional query filters (`?rider_name=...`, `?track_name=...`, `?date=...`).
 * `GET /api/sessions/:id`: Get metadata for a specific session.
 * `GET /api/sessions/:id/data`: Returns pre-parsed JSON point array (compressed with Express gzip middleware) for instant client rendering.
 * `GET /api/sessions/:id/export?format=vbo|raw`: Download standardized `.vbo` file (default) or original raw log file.

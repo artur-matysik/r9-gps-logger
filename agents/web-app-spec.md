@@ -18,11 +18,16 @@ Tracks are defined with a comprehensive multi-feature model:
   - `turnNumber`: Sequential corner number (1, 2, ...).
   - `name`: Corner name or label (e.g. "Turn 1 - Hairpin").
   - `direction`: `'left' | 'right'`.
+  - `enabled`: Optional boolean (default `true`). When toggled off, the turn is excluded from analysis calculations and navigation traversal across `TurnDashboard`, `SessionSidebar`, and `TrackMap`, but remains editable and labeled `(off)` in the Track Editor.
   - `entryGate`: Gate line defining corner entry / braking zone (default width 20m, range 5m–30m).
   - `exitGate`: Gate line defining corner exit / acceleration zone (default width 20m, range 5m–30m).
   - `apex`: Geodetic coordinate (`[lng, lat]`) placed on the inner curb apex, with curb position (`inside_left` | `inside_right`).
-* **Reference Line (`ReferenceLine`):** Optional ordered sequence of reference points (`lat`, `lng`, `speedKmH`) for delta comparisons and guidance. Can be uploaded via JSON, set directly from the session's fastest lap, or cleared.
-* **UI Layout Visibility Toggle:** A top header checkbox ("Show Layout", default unchecked/off) toggles the turn and sector map overlays, keeping the main telemetry view uncluttered during session review.
+* **Reference Line Architecture (`ReferenceLine` & `referenceLines`):**
+  - Optional ordered sequences of reference points (`lat`, `lng`, `speedKmH`) for delta comparisons and corner guidance.
+  - **Bike Separation:** Tracks maintain multiple reference lines separated by motorcycle (`bikeName?: string | null`), ensuring riders on different bikes (e.g. Yamaha R9 vs KTM RC390) compare against bike-specific lines and speeds.
+  - **Effective Reference Line Selection (`getEffectiveReferenceLine`):** Transparently selects the active session's bike reference line, falling back to general/unassigned or the primary line.
+  - **All-Time Fastest Lap Extraction:** The track editor suggests and can automatically extract the fastest lap across all logged historical sessions matching the track/bike, downloading the session points and detecting laps on the fly.
+* **UI Layout Visibility Toggle:** A top header checkbox ("Show Layout", toggleable on `Laps`, `Turns`, and `Sectors` tabs) controls turn gates, apex pins, and sector split overlays, enabling clean satellite view of raw lines when unchecked.
 * **Persistence & Synchronization:** Stored in browser `localStorage` and synchronized automatically with the backend via `/api/tracks` endpoints (`GET` and `PUT`).
 
 ### 3. Lap & Sector Timing Engine (`src/utils/lapTimer.ts`)
@@ -37,16 +42,72 @@ Tracks are defined with a comprehensive multi-feature model:
 ### 4. Cornering Telemetry & Guidance Engine (`src/utils/turnAnalyzer.ts`)
 Extracts cornering performance metrics for any lap:
 * **Entry Speed:** Interpolated speed at `turn.entryGate` crossing.
+* **Midpoint Speed:** Speed at 50% cumulative distance along the turn trajectory.
 * **Lowest Speed ($v_{\text{min}}$):** Minimum speed recorded between entry and exit gate crossings.
 * **Exit Speed:** Interpolated speed at `turn.exitGate` crossing.
-* **Actual Apex Location & Curb Distance:** Identifies GPS coordinate of $v_{\text{min}}$ and calculates distance to the defined curb apex using `turf.distance`.
-* **Apex Timing Classification:**
-  - `early`: Rider achieved minimum speed $>3.5\text{m}$ before the defined apex.
-  - `mid`: Geometric / ideal apex ($\pm 3.5\text{m}$ of defined apex).
-  - `late`: Rider achieved minimum speed $>3.5\text{m}$ after the defined apex.
-* **Reference Line Guidance:** When a reference line is present, computes speed deltas ($\Delta v_{\text{entry}}, \Delta v_{\text{min}}, \Delta v_{\text{exit}}$) and generates automated coaching feedback (e.g. "Entry speed 8.5 km/h below reference", "Wide on apex by 2.1m"). When no reference line exists, cleanly displays existing statistics without empty placeholders.
+* **Actual Apex Location & Curb Distance:** Identifies GPS coordinate of $v_{\text{min}}$ and calculates distance in meters to the defined curb apex using `turf.distance`.
+* **Cornering Coaching Guidance:** When a reference line is present, computes speed deltas ($\Delta v_{\text{entry}}, \Delta v_{\text{min}}, \Delta v_{\text{exit}}$) and generates automated coaching alerts strictly focused on entry speed and exit speed (e.g. "Entry speed 6.2 km/h below reference", "Exit speed 5.4 km/h below reference"). When no reference line exists, cleanly displays existing statistics without empty placeholders.
 
-### 5. Telemetry Visualizer & Map Sync (`TrackMap.tsx` & `TelemetryChart.tsx`)
+### 5. Multi-Sector Timing & Speed Engine (`src/utils/sectorAnalyzer.ts`)
+* Analyzes per-sector segment metrics for each lap:
+  - Sector duration ($t_{\text{split}}$) and delta vs session/day best.
+  - Sector entry speed, exit speed, minimum speed, and maximum/top speed.
+  - Sector start gate and end gate geodetic bounding geometries.
+
+### 6. Dashboards & Compact Header Layout (`TurnDashboard.tsx`, `SectorDashboard.tsx`, `App.tsx`)
+* **Top Navigation Bar:** Unified navigation spanning `Laps` (full session telemetry map & speed chart), `Turns` (corner analysis dashboard), `Sectors` (timing split matrix), `Statistics`, and `Config`.
+* **Compact Header Controls:** The "Upload Session" action is implemented as a compact icon button positioned directly between the app name and the track name badge, maximizing vertical view space on mobile. The "Edit Track" button is completely removed from the main telemetry views; track creation and map geometry editing are initiated strictly through Config (`ConfigPanel.tsx` -> "Manage Tracks").
+* **Unified Session Layout:** Preserves the split layout (Map + Analytics panel on the left, SessionSidebar on the right) across all telemetry views.
+* **Three-Tier Focus Scoping:**
+  - **Entire Day:** Aggregates all sessions and laps recorded on that date, calculating day-wide bests, multi-session corner/sector progressions, and cross-session comparison tables.
+  - **Session:** Evaluates all laps within the currently selected session, identifying session bests, averages, and lap-by-lap comparison matrices.
+  - **Particular Lap:** Isolates a specific lap with highlighted trajectory on map, detailed cornering/sector KPI gauges, deltas vs reference line, and coaching feedback.
+* **Turn Dashboard:** Dropdown turn selector with prev/next controls, map auto-zoom tightly framing the corner boundaries with maximal available zoom, and entry/midpoint/lowest ($v_{\text{min}}$)/exit speed telemetry. The "Apex Curb Dist" metric is completely removed from the dashboard and comparison table. The lap-by-lap turn comparison table shows strictly four columns: `Lap`, `Entry`, `Slowest`, and `Exit`, strictly filtered to enabled turns.
+* **Sector Dashboard:** Dropdown sector selector with prev/next controls, map auto-zoom tightly framing the timing sector, and split times/speeds comparison matrix.
+* **Pre-Lap & Post-Lap Detection Engine (`src/utils/lapTimer.ts`):**
+  - Sessions are evaluated as a unified sequence without aggressive stint splitting, preventing spurious micro-stints caused by stationary pit stops, slow warm-ups, or initial GPS lock acquisition.
+  - **Pre-Lap (Out-Lap):** Exactly one pre-lap per session, containing points recorded from start of session logging up to the first Start/Finish line crossing (`lapType: 'pre-lap'`, `lapNumber: 0`, `label: 'Pre-Lap'`).
+  - **Regular Laps:** Closed competition laps between consecutive verified S/F line crossings (`lapType: 'regular'`, `lapNumber: 1, 2, ...`).
+  - **Post-Lap (In-Lap):** Exactly one post-lap per session, containing points recorded from the final S/F line crossing to session termination (`lapType: 'post-lap'`, `lapNumber: -1`, `label: 'Post-Lap'`).
+  - Pre-laps and post-laps are selectable, rendered with distinctive slate tones (`#94a3b8` / `#64748b`), and excluded from "Best Lap" statistics and theoretical best matrices.
+  - **Entire Day Multi-Session Aggregation:** In Day focus mode, laps across all sessions of the day are combined sequentially with unique lap numbering (`Lap 1..M`) and session-tagged pre/post labels (e.g. `Pre-Lap (S1)`, `Post-Lap (S1)`), preventing key/number collisions.
+* **Session History & Collapsible Hierarchy (`SessionSidebar.tsx`):**
+  - **Track & Rider Dropdown Filters:** Integrated `<select>` dropdowns for Track and Rider with "All Tracks" and "All Riders" options. Filter queries are processed on the backend (`GET /api/sessions?rider_name=...&track_name=...`) and enforced via reactive client-side filtering in `SessionSidebar` for instantaneous responsiveness.
+  - **Chronological Sorting:** Arranged by time with the most recent first across both days and sessions.
+  - **Two-Level Collapsible Hierarchy:** Groups sessions under collapsible Day headers (e.g. `> 2026-09-27`), each expanding to reveal collapsible sessions (e.g. `> 12:15`, `> 11:15`). Automatically expands the day and session matching the active session.
+  - **Streamlined Laps View:** Lists Pre-Lap, numbered regular laps, and Post-Lap with duration, top speed, average speed, and color badges matching the map and velocity chart. Best lap badge is strictly reserved for closed competition laps. Redundant Sectors, Turns, and Day/Session/Lap scope selector tabs are removed from the sidebar.
+  - Automatically loads the latest session across all logged sessions on application startup.
+
+### 7. Telemetry Visualizer & Map Sync (`TrackMap.tsx` & `TelemetryChart.tsx`)
 * **Layered Map Overlays:** Renders Start/Finish gate (green), Sector split gates (amber), Turn Entry (cyan) and Exit (orange) gates, Apex target pins (purple), and dashed Reference Lines.
-* **Interactive Track Editor:** Direct on-map manipulation of gate positions and apex pins with real-time recalculation of laps and corner metrics.
+* **Mobile-Optimized Bounds Auto-Fitting & Maximal Corner Zoom:** Automatically pans and zooms map into the active lap, turn, or sector with mobile-aware viewport padding. In Turn focus mode, bounding coordinates are restricted strictly to the turn entry gate, exit gate, and apex, centering on the corner and maximizing available satellite zoom level (clamped up to zoom 20). Tapping a lap on mobile smoothly scrolls the map into view.
+* **Interactive Track Editor:** Direct on-map manipulation of gate positions and apex pins with real-time recalculation of laps and corner metrics, launched via Config.
 * **ECharts Synchronization:** Synchronizes speed curves with map position marker and zoom selection.
+* **Display Options & "Laps by Color" (`src/utils/lapColors.ts`):**
+  - Configurable via Config -> Display Options tab (persisted in `localStorage` under `r9_display_options`).
+  - Colors are generated dynamically using golden angle hue distribution ($137.508^\circ$), ensuring consecutive laps receive maximally spaced, high-contrast, vibrant hues without needing predefined palette definitions in Config.
+  - When enabled, renders each lap's GPS path on `TrackMap` in its unique lap color, with out/in lap segments subtly indicated in gray.
+  - `TelemetryChart` speed curves match the exact same per-lap color code 1:1, rendering distinct colored series and area gradients per lap for rapid visual lap-by-lap speed comparison.
+  - `SessionSidebar` lap entries display matching color dot badges and colored border highlights corresponding to each lap number.
+* **Pit Time & Idle Gap Compression (`src/utils/pitTimeFilter.ts`):**
+  - Configurable in Config -> Display Options ("Remove Pit Time" toggle, default `true`; "Minimum Moving Speed" input, default `10` km/h).
+  - Detects prolonged non-riding intervals (idle speeds $< \text{minMovingSpeed}$ or logger pauses lasting $\ge 15\text{s}$) and compresses them to a compact 2-second stint break.
+  - Excises flat empty gaps stretching across multi-stint sessions, presenting active riding stints seamlessly adjacent across the full width of the velocity chart.
+  - Uses continuous monotonic piecewise-linear mapping ($t \leftrightarrow \text{chartTime}$) preserving 1:1 synchronization with map marker position, scrub time, and real-time tooltip timestamps.
+* **Map & Reference Line Styling Customization (`TrackMap.tsx`, `ConfigPanel.tsx`, `displayOptions.ts`):**
+  - **Trajectory Line Width:** Configurable rider GPS line thickness (1–10 px, default 4 px).
+  - **Reference Line Styling:** Full customization of the ideal reference racing line:
+    - **Color:** Color picker + hex input + quick swatches (Default white `#ffffff` for contrast against colorful lap lines, Cyan `#38bdf8`, Amber `#fbbf24`).
+    - **Style:** Toggle between dashed (`- - - Dashed`) and solid (`─── Solid`) stroke rendering.
+    - **Width:** Thickness (1–10 px, default 3 px).
+    - **Transparency / Opacity:** Transparency control (10% to 100%, default 90%).
+* **Single Lap Auto-Width Rescaling (`TelemetryChart.tsx`):**
+  - When selecting an individual lap, the velocity graph immediately rescales to the lap's data bounds (`dataMin` to `dataMax`), expanding the lap's speed curve across 100% of the chart width for granular corner-by-corner analysis.
+* **Production Deployment Pipeline (`web-app/deploy.ps1`):**
+  - Automated PowerShell deployment script:
+    - Builds production frontend bundle (`npm run build`).
+    - Syncs `dist/`, `docker-compose.yml`, and `nginx.conf` via `scp`.
+    - Syncs backend `src/`, `package.json`, and `tsconfig.json`.
+    - Adjusts permissions and restarts Docker Compose services remotely (`docker compose up -d --build --force-recreate`).
+    - Verifies production availability over Tailscale HTTPS tunnel.
+

@@ -1,15 +1,37 @@
 import { useState, useEffect } from 'react';
-import { Edit2, Trash2, MapPin, Check, Plus } from 'lucide-react';
+import { Edit2, Trash2, MapPin, Check, Plus, Palette, Timer, Sliders, Eye } from 'lucide-react';
 import { getSavedTracks, fetchRemoteTracks, deleteTrack, editTrack } from '../utils/trackManager';
 import type { SavedTrack } from '../utils/trackManager';
+import type { DisplayOptions } from '../utils/displayOptions';
 
 interface ConfigPanelProps {
   onSelectTrack?: (track: SavedTrack) => void;
   onEditTrack?: (track: SavedTrack) => void;
+  onCreateTrack?: () => void;
+  displayOptions?: DisplayOptions;
+  onUpdateDisplayOptions?: (patch: Partial<DisplayOptions>) => void;
+  lapsByColor?: boolean;
+  onToggleLapsByColor?: (enabled: boolean) => void;
+  removePitTime?: boolean;
+  onToggleRemovePitTime?: (enabled: boolean) => void;
+  minMovingSpeedKmH?: number;
+  onChangeMinMovingSpeed?: (speed: number) => void;
 }
 
-export default function ConfigPanel({ onSelectTrack, onEditTrack }: ConfigPanelProps) {
-  const [activeTab, setActiveTab] = useState<'tracks' | 'riders' | 'bikes'>('tracks');
+export default function ConfigPanel({ 
+  onSelectTrack, 
+  onEditTrack, 
+  onCreateTrack,
+  displayOptions,
+  onUpdateDisplayOptions,
+  lapsByColor,
+  onToggleLapsByColor,
+  removePitTime = true,
+  onToggleRemovePitTime,
+  minMovingSpeedKmH = 10,
+  onChangeMinMovingSpeed
+}: ConfigPanelProps) {
+  const [activeTab, setActiveTab] = useState<'tracks' | 'riders' | 'bikes' | 'display'>('tracks');
   
   // Tracks state
   const [tracks, setTracks] = useState<SavedTrack[]>(getSavedTracks());
@@ -132,11 +154,25 @@ export default function ConfigPanel({ onSelectTrack, onEditTrack }: ConfigPanelP
           >
             Manage Bikes
           </button>
+          <button 
+            className={`flex-1 py-3 text-sm font-medium ${activeTab === 'display' ? 'text-emerald-400 border-b-2 border-emerald-400' : 'text-neutral-400 hover:text-white'}`}
+            onClick={() => setActiveTab('display')}
+          >
+            Display Options
+          </button>
         </div>
         
         <div className="flex-1 overflow-y-auto p-4 space-y-3">
           {activeTab === 'tracks' && (
             <>
+              {onCreateTrack && (
+                <button 
+                  onClick={onCreateTrack} 
+                  className="w-full flex items-center justify-center gap-2 bg-neutral-800 hover:bg-neutral-700 text-emerald-400 p-3 rounded-lg border border-neutral-700 transition-colors mb-2 font-medium text-xs sm:text-sm"
+                >
+                  <Plus className="w-4 h-4" /> Create New Track
+                </button>
+              )}
               {tracks.length === 0 ? (
                 <p className="text-center text-neutral-500 py-8">No saved tracks found.</p>
               ) : (
@@ -245,6 +281,309 @@ export default function ConfigPanel({ onSelectTrack, onEditTrack }: ConfigPanelP
               ))}
             </>
           )}
+
+          {activeTab === 'display' && (() => {
+            const lapsColorEnabled = displayOptions ? displayOptions.lapsByColor : !!lapsByColor;
+            const pitTimeEnabled = displayOptions ? displayOptions.removePitTime : (removePitTime ?? true);
+            const minSpeed = displayOptions ? displayOptions.minMovingSpeedKmH : (minMovingSpeedKmH ?? 10);
+            const currentLineWidth = displayOptions ? displayOptions.lineWidth : 4;
+            const currentRefLineWidth = displayOptions ? displayOptions.refLineWidth : 3;
+            const currentRefLineOpacity = displayOptions ? displayOptions.refLineOpacity : 0.9;
+            const currentRefLineStyle = displayOptions ? displayOptions.refLineStyle : 'dashed';
+            const currentRefLineColor = displayOptions ? displayOptions.refLineColor : '#ffffff';
+
+            const updateOpt = (patch: Partial<DisplayOptions>) => {
+              if (onUpdateDisplayOptions) {
+                onUpdateDisplayOptions(patch);
+              }
+            };
+
+            return (
+              <div className="space-y-4">
+                {/* General Display Options Card */}
+                <div className="bg-neutral-800/50 border border-neutral-700/50 p-4 rounded-xl space-y-4">
+                  {/* Laps by Color */}
+                  <div className="flex items-center justify-between gap-4">
+                    <div>
+                      <h3 className="text-base font-bold text-white flex items-center gap-2">
+                        <Palette className="w-5 h-5 text-emerald-400" />
+                        Laps by Color
+                      </h3>
+                      <p className="text-xs text-neutral-400 mt-1 max-w-md">
+                        Colorize each individual lap on the track map with a distinct color, matching the velocity chart speed curves for immediate visual comparison.
+                      </p>
+                    </div>
+                    <label className="relative inline-flex items-center cursor-pointer shrink-0">
+                      <input
+                        type="checkbox"
+                        checked={lapsColorEnabled}
+                        onChange={(e) => {
+                          const val = e.target.checked;
+                          updateOpt({ lapsByColor: val });
+                          onToggleLapsByColor?.(val);
+                        }}
+                        className="sr-only peer"
+                      />
+                      <div className="w-11 h-6 bg-neutral-700 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-emerald-500"></div>
+                    </label>
+                  </div>
+
+                  {/* Remove Pit Time Setting */}
+                  <div className="flex items-center justify-between gap-4 pt-3 border-t border-neutral-700/60">
+                    <div>
+                      <h3 className="text-base font-bold text-white flex items-center gap-2">
+                        <Timer className="w-5 h-5 text-amber-400" />
+                        Remove Pit (Non-Riding) Time
+                      </h3>
+                      <p className="text-xs text-neutral-400 mt-1 max-w-md">
+                        Detect and compress prolonged stationary stops or gaps in the pit lane so active riding stints appear seamlessly on the velocity chart.
+                      </p>
+                    </div>
+                    <label className="relative inline-flex items-center cursor-pointer shrink-0">
+                      <input
+                        type="checkbox"
+                        checked={pitTimeEnabled}
+                        onChange={(e) => {
+                          const val = e.target.checked;
+                          updateOpt({ removePitTime: val });
+                          onToggleRemovePitTime?.(val);
+                        }}
+                        className="sr-only peer"
+                      />
+                      <div className="w-11 h-6 bg-neutral-700 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-emerald-500"></div>
+                    </label>
+                  </div>
+
+                  {/* Minimum Moving Speed */}
+                  {pitTimeEnabled && (
+                    <div className="flex items-center justify-between gap-4 pt-3 border-t border-neutral-700/60">
+                      <div>
+                        <h4 className="text-xs font-semibold text-neutral-300 uppercase tracking-wider">
+                          Minimum Moving Speed
+                        </h4>
+                        <p className="text-xs text-neutral-400 mt-0.5">
+                          Speeds below this threshold during prolonged stops are classified as pit/idle time.
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-2 shrink-0">
+                        <input 
+                          type="number"
+                          min={1}
+                          max={50}
+                          value={minSpeed}
+                          onChange={(e) => {
+                            const val = Math.max(1, Number(e.target.value));
+                            updateOpt({ minMovingSpeedKmH: val });
+                            onChangeMinMovingSpeed?.(val);
+                          }}
+                          className="w-16 bg-neutral-900 border border-neutral-700 rounded px-2 py-1 text-right text-sm font-mono text-white focus:outline-none focus:border-emerald-500"
+                        />
+                        <span className="text-xs text-neutral-400 font-medium">km/h</span>
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                {/* Trajectory Line Width Card */}
+                <div className="bg-neutral-800/50 border border-neutral-700/50 p-4 rounded-xl space-y-3">
+                  <div className="flex items-center justify-between">
+                    <div>
+                      <h3 className="text-base font-bold text-white flex items-center gap-2">
+                        <Sliders className="w-5 h-5 text-sky-400" />
+                        Trajectory Line Width
+                      </h3>
+                      <p className="text-xs text-neutral-400 mt-0.5">
+                        Thickness of rider lines and lap paths on the track map.
+                      </p>
+                    </div>
+                    <span className="font-mono text-sm font-bold text-sky-400 bg-neutral-900 border border-neutral-700 px-2.5 py-1 rounded">
+                      {currentLineWidth} px
+                    </span>
+                  </div>
+                  <div className="pt-2">
+                    <input 
+                      type="range"
+                      min={1}
+                      max={10}
+                      step={1}
+                      value={currentLineWidth}
+                      onChange={(e) => updateOpt({ lineWidth: Number(e.target.value) })}
+                      className="w-full h-1.5 bg-neutral-700 rounded-lg appearance-none cursor-pointer accent-sky-500"
+                    />
+                    <div className="flex justify-between text-[10px] text-neutral-500 mt-1 font-mono">
+                      <span>1 px</span>
+                      <span>5 px</span>
+                      <span>10 px</span>
+                    </div>
+                  </div>
+                </div>
+
+                {/* Reference Line Styling Card */}
+                <div className="bg-neutral-800/50 border border-neutral-700/50 p-4 rounded-xl space-y-4">
+                  <div>
+                    <h3 className="text-base font-bold text-white flex items-center gap-2">
+                      <Eye className="w-5 h-5 text-indigo-400" />
+                      Reference Line Styling
+                    </h3>
+                    <p className="text-xs text-neutral-400 mt-0.5">
+                      Visual appearance of the ideal reference racing line on the track map.
+                    </p>
+                  </div>
+
+                  {/* Reference Line Color */}
+                  <div className="pt-3 border-t border-neutral-700/60 space-y-2">
+                    <div className="flex items-center justify-between">
+                      <span className="text-xs font-semibold text-neutral-300 uppercase tracking-wider">
+                        Line Color
+                      </span>
+                      <span className="text-[11px] text-neutral-400">
+                        Default white (#ffffff) ensures strong contrast against colorful lap lines
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-3">
+                      <input 
+                        type="color"
+                        value={currentRefLineColor}
+                        onChange={(e) => updateOpt({ refLineColor: e.target.value })}
+                        className="w-9 h-9 rounded cursor-pointer border border-neutral-600 bg-neutral-900 p-0.5"
+                        title="Pick reference line color"
+                      />
+                      <input 
+                        type="text"
+                        value={currentRefLineColor}
+                        onChange={(e) => updateOpt({ refLineColor: e.target.value })}
+                        className="w-28 bg-neutral-900 border border-neutral-700 rounded px-2.5 py-1 text-sm font-mono text-white focus:outline-none focus:border-indigo-500"
+                        placeholder="#ffffff"
+                      />
+                      <div className="flex items-center gap-1.5 ml-auto">
+                        <button
+                          type="button"
+                          onClick={() => updateOpt({ refLineColor: '#ffffff' })}
+                          className={`px-2.5 py-1 text-xs rounded border transition-colors ${
+                            currentRefLineColor.toLowerCase() === '#ffffff' 
+                              ? 'bg-neutral-200 text-neutral-900 font-bold border-white' 
+                              : 'bg-neutral-900 text-neutral-300 border-neutral-700 hover:border-neutral-500'
+                          }`}
+                        >
+                          White (Default)
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => updateOpt({ refLineColor: '#38bdf8' })}
+                          className={`px-2.5 py-1 text-xs rounded border transition-colors ${
+                            currentRefLineColor.toLowerCase() === '#38bdf8' 
+                              ? 'bg-sky-500 text-neutral-950 font-bold border-sky-400' 
+                              : 'bg-neutral-900 text-neutral-300 border-neutral-700 hover:border-neutral-500'
+                          }`}
+                        >
+                          Cyan
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => updateOpt({ refLineColor: '#fbbf24' })}
+                          className={`px-2.5 py-1 text-xs rounded border transition-colors ${
+                            currentRefLineColor.toLowerCase() === '#fbbf24' 
+                              ? 'bg-amber-400 text-neutral-950 font-bold border-amber-300' 
+                              : 'bg-neutral-900 text-neutral-300 border-neutral-700 hover:border-neutral-500'
+                          }`}
+                        >
+                          Amber
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Reference Line Style (Solid vs Dashed) */}
+                  <div className="pt-3 border-t border-neutral-700/60 flex items-center justify-between gap-4">
+                    <div>
+                      <h4 className="text-xs font-semibold text-neutral-300 uppercase tracking-wider">
+                        Line Style
+                      </h4>
+                      <p className="text-xs text-neutral-400 mt-0.5">
+                        Choose between dashed or solid stroke for the reference line.
+                      </p>
+                    </div>
+                    <div className="inline-flex rounded-lg bg-neutral-900 p-1 border border-neutral-700 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => updateOpt({ refLineStyle: 'dashed' })}
+                        className={`px-3 py-1 text-xs font-medium rounded-md transition-colors ${
+                          currentRefLineStyle === 'dashed'
+                            ? 'bg-indigo-600 text-white font-bold shadow'
+                            : 'text-neutral-400 hover:text-white'
+                        }`}
+                      >
+                        - - - Dashed
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => updateOpt({ refLineStyle: 'solid' })}
+                        className={`px-3 py-1 text-xs font-medium rounded-md transition-colors ${
+                          currentRefLineStyle === 'solid'
+                            ? 'bg-indigo-600 text-white font-bold shadow'
+                            : 'text-neutral-400 hover:text-white'
+                        }`}
+                      >
+                        ─── Solid
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Reference Line Width */}
+                  <div className="pt-3 border-t border-neutral-700/60 space-y-2">
+                    <div className="flex items-center justify-between">
+                      <span className="text-xs font-semibold text-neutral-300 uppercase tracking-wider">
+                        Line Width
+                      </span>
+                      <span className="font-mono text-xs font-bold text-indigo-400 bg-neutral-900 border border-neutral-700 px-2 py-0.5 rounded">
+                        {currentRefLineWidth} px
+                      </span>
+                    </div>
+                    <input 
+                      type="range"
+                      min={1}
+                      max={10}
+                      step={1}
+                      value={currentRefLineWidth}
+                      onChange={(e) => updateOpt({ refLineWidth: Number(e.target.value) })}
+                      className="w-full h-1.5 bg-neutral-700 rounded-lg appearance-none cursor-pointer accent-indigo-500"
+                    />
+                    <div className="flex justify-between text-[10px] text-neutral-500 font-mono">
+                      <span>1 px</span>
+                      <span>5 px</span>
+                      <span>10 px</span>
+                    </div>
+                  </div>
+
+                  {/* Reference Line Transparency / Opacity */}
+                  <div className="pt-3 border-t border-neutral-700/60 space-y-2">
+                    <div className="flex items-center justify-between">
+                      <span className="text-xs font-semibold text-neutral-300 uppercase tracking-wider">
+                        Line Transparency / Opacity
+                      </span>
+                      <span className="font-mono text-xs font-bold text-indigo-400 bg-neutral-900 border border-neutral-700 px-2 py-0.5 rounded">
+                        {Math.round(currentRefLineOpacity * 100)}%
+                      </span>
+                    </div>
+                    <input 
+                      type="range"
+                      min={0.1}
+                      max={1.0}
+                      step={0.05}
+                      value={currentRefLineOpacity}
+                      onChange={(e) => updateOpt({ refLineOpacity: Number(e.target.value) })}
+                      className="w-full h-1.5 bg-neutral-700 rounded-lg appearance-none cursor-pointer accent-indigo-500"
+                    />
+                    <div className="flex justify-between text-[10px] text-neutral-500 font-mono">
+                      <span>10% (Faint)</span>
+                      <span>50%</span>
+                      <span>100% (Opaque)</span>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            );
+          })()}
         </div>
       </div>
     </div>

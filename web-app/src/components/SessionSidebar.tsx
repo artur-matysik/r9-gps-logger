@@ -1,70 +1,98 @@
-import React, { useEffect, useState } from 'react';
-import { Calendar, ChevronDown, ChevronRight, Trash2, Edit2, X, Save, Clock, Map as MapIcon, TrendingUp, Gauge, Download, Route, Crosshair, AlertCircle } from 'lucide-react';
+import React, { useEffect, useState, useMemo } from 'react';
+import { Calendar, ChevronDown, ChevronRight, Trash2, Edit2, X, Save, Clock, Map as MapIcon, TrendingUp, Gauge, Download } from 'lucide-react';
 import * as turf from '@turf/turf';
-import { formatLapTime, formatSectorTime, calculateTheoreticalBest } from '../utils/lapTimer';
+import { formatLapTime } from '../utils/lapTimer';
 import type { Lap } from '../utils/lapTimer';
 import { fetchSessions, deleteSession, updateSession, getSessionExportUrl } from '../utils/api';
 import type { SessionMeta } from '../utils/api';
 import type { TrackPoint } from '../utils/telemetryParser';
-import type { SavedTrack } from '../utils/trackManager';
-import type { TurnMetric } from '../utils/turnAnalyzer';
+import { getSavedTracks, fetchRemoteTracks } from '../utils/trackManager';
+import { getLapColor } from '../utils/lapColors';
 
 interface SessionSidebarProps {
-  currentTrackName: string | null;
-  currentTrack?: SavedTrack | null;
   currentSessionId: string | null;
   laps: Lap[];
   trackPoints: TrackPoint[];
   selectedLap: number | null;
-  turnMetrics?: TurnMetric[];
-  selectedTurnId?: string | null;
   onSelectLap: (lapNumber: number | null) => void;
-  onSelectTurn?: (turnId: string | null) => void;
   onSelectSession: (session: SessionMeta) => void;
   onClearSession: () => void;
   refreshTrigger: number;
+  lapsByColor?: boolean;
+}
+
+interface DayGroup {
+  dateKey: string;      // e.g. "2026-09-27"
+  sessions: SessionMeta[]; // Sessions within the day sorted descending
 }
 
 export default function SessionSidebar({ 
-  currentTrackName, 
-  currentTrack,
   currentSessionId, 
   laps, 
   trackPoints,
   selectedLap, 
-  turnMetrics = [],
-  selectedTurnId,
   onSelectLap, 
-  onSelectTurn,
   onSelectSession,
   onClearSession,
-  refreshTrigger
+  refreshTrigger,
+  lapsByColor = false
 }: SessionSidebarProps) {
   const [sessions, setSessions] = useState<SessionMeta[]>([]);
   const [loading, setLoading] = useState(false);
   const [config, setConfig] = useState<any>(null);
   
+  // Filter options lists populated across all sessions
+  const [allTracksList, setAllTracksList] = useState<string[]>([]);
+  const [allRidersList, setAllRidersList] = useState<string[]>([]);
+
+  const [filterTrack, setFilterTrack] = useState<string>("");
+  const [filterRider, setFilterRider] = useState<string>("");
+
+  // Hierarchy expansion state
+  const [expandedDays, setExpandedDays] = useState<Set<string>>(new Set());
+  const [expandedSessionId, setExpandedSessionId] = useState<string | null>(currentSessionId);
+
+  // Edit Modal State
   const [editingSession, setEditingSession] = useState<SessionMeta | null>(null);
   const [editRider, setEditRider] = useState("");
   const [editBike, setEditBike] = useState("");
   const [editNotes, setEditNotes] = useState("");
-  
-  const [filterTrack, setFilterTrack] = useState<string>("");
-  const [filterRider, setFilterRider] = useState<string>("");
 
-  // Sub-tabs for expanded telemetry analysis
-  const [telemetrySubTab, setTelemetrySubTab] = useState<'laps' | 'sectors' | 'turns'>('laps');
-
+  // Fetch initial config and populate track/rider dropdown options
   useEffect(() => {
-    fetch('/api/config').then(r => r.json()).then(setConfig).catch(() => {});
-  }, []);
+    fetch('/api/config')
+      .then(r => r.json())
+      .then(cfg => {
+        setConfig(cfg);
+        if (cfg?.riders) {
+          const riderNames = cfg.riders.map((r: any) => r.name).filter(Boolean);
+          setAllRidersList(prev => Array.from(new Set([...prev, ...riderNames])).sort());
+        }
+      })
+      .catch(() => {});
 
-  useEffect(() => {
-    if (currentTrackName) {
-      setFilterTrack(currentTrackName);
+    // Populate track names from local & remote tracks
+    try {
+      const local = getSavedTracks().map(t => t.name).filter(Boolean);
+      setAllTracksList(prev => Array.from(new Set([...prev, ...local])).sort());
+      fetchRemoteTracks().then(remotes => {
+        const remoteNames = remotes.map(t => t.name).filter(Boolean);
+        setAllTracksList(prev => Array.from(new Set([...prev, ...local, ...remoteNames])).sort());
+      }).catch(() => {});
+    } catch (e) {
+      console.error(e);
     }
-  }, [currentTrackName]);
 
+    // Also fetch all sessions once to extract all historical tracks & riders for dropdowns
+    fetchSessions().then(all => {
+      const tNames = all.map(s => s.track_name).filter((n): n is string => !!n && n.trim().length > 0);
+      const rNames = all.map(s => s.rider_name).filter((n): n is string => !!n && n.trim().length > 0);
+      setAllTracksList(prev => Array.from(new Set([...prev, ...tNames])).sort());
+      setAllRidersList(prev => Array.from(new Set([...prev, ...rNames])).sort());
+    }).catch(() => {});
+  }, [refreshTrigger]);
+
+  // Load sessions matching active filters
   useEffect(() => {
     loadSessions();
   }, [filterTrack, filterRider, refreshTrigger]);
@@ -78,10 +106,89 @@ export default function SessionSidebar({
       });
       setSessions(data);
     } catch (err) {
-      console.error(err);
+      console.error("Failed to load sessions:", err);
     } finally {
       setLoading(false);
     }
+  };
+
+  // Group sessions by day and arrange by time (most recent first), filtered by track & rider
+  const dayGroups: DayGroup[] = useMemo(() => {
+    const pad = (n: number) => n.toString().padStart(2, '0');
+    
+    // Filter sessions matching active filters
+    const filtered = sessions.filter(session => {
+      if (filterTrack && session.track_name !== filterTrack) return false;
+      if (filterRider && session.rider_name !== filterRider) return false;
+      return true;
+    });
+
+    // Sort all filtered sessions strictly descending by start_time
+    const sorted = [...filtered].sort((a, b) => {
+      const timeA = a.start_time ? new Date(a.start_time).getTime() : 0;
+      const timeB = b.start_time ? new Date(b.start_time).getTime() : 0;
+      return timeB - timeA;
+    });
+
+    const groupsMap = new Map<string, SessionMeta[]>();
+    for (const session of sorted) {
+      let key = 'Unknown Date';
+      if (session.start_time) {
+        const d = new Date(session.start_time);
+        key = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+      }
+      if (!groupsMap.has(key)) {
+        groupsMap.set(key, []);
+      }
+      groupsMap.get(key)!.push(session);
+    }
+
+    const groups: DayGroup[] = [];
+    for (const [dateKey, daySessions] of groupsMap.entries()) {
+      groups.push({
+        dateKey,
+        sessions: daySessions
+      });
+    }
+
+    return groups;
+  }, [sessions, filterTrack, filterRider]);
+
+  // Auto-expand the day and session matching currentSessionId
+  useEffect(() => {
+    if (currentSessionId && sessions.length > 0) {
+      setExpandedSessionId(currentSessionId);
+      const active = sessions.find(s => s.id === currentSessionId);
+      if (active && active.start_time) {
+        const d = new Date(active.start_time);
+        const pad = (n: number) => n.toString().padStart(2, '0');
+        const key = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+        setExpandedDays(prev => {
+          const next = new Set(prev);
+          next.add(key);
+          return next;
+        });
+      }
+    }
+  }, [currentSessionId, sessions]);
+
+  // If no day is expanded and sessions are loaded, expand the most recent day
+  useEffect(() => {
+    if (dayGroups.length > 0 && expandedDays.size === 0 && !currentSessionId) {
+      setExpandedDays(new Set([dayGroups[0].dateKey]));
+    }
+  }, [dayGroups]);
+
+  const toggleDay = (dateKey: string) => {
+    setExpandedDays(prev => {
+      const next = new Set(prev);
+      if (next.has(dateKey)) {
+        next.delete(dateKey);
+      } else {
+        next.add(dateKey);
+      }
+      return next;
+    });
   };
 
   const handleDelete = async (id: string, e: React.MouseEvent) => {
@@ -99,14 +206,12 @@ export default function SessionSidebar({
     }
   };
 
-  const validLaps = laps.filter(l => l.lapTimeMs > 0);
+  const validLaps = laps.filter(l => l.lapTimeMs > 0 && l.lapNumber > 0 && l.lapType !== 'pre-lap' && l.lapType !== 'post-lap');
   const bestLapMs = validLaps.length > 0 
     ? Math.min(...validLaps.map(l => l.lapTimeMs)) 
     : Infinity;
 
-  // Sector timing metrics
-  const numSectors = currentTrack?.sectors ? currentTrack.sectors.length + 1 : 0;
-  const theoreticalBest = calculateTheoreticalBest(laps, numSectors);
+  const pad = (n: number) => n.toString().padStart(2, '0');
 
   return (
     <div className="flex flex-col h-full bg-neutral-900 border-l border-neutral-800 text-white">
@@ -121,356 +226,255 @@ export default function SessionSidebar({
           <span className="text-[11px] text-neutral-500 font-mono">{sessions.length} total</span>
         </div>
 
+        {/* Track and Rider Dropdowns */}
         <div className="flex gap-2 text-xs">
-          <input 
-            type="text"
-            placeholder="Filter track..."
+          <select 
             value={filterTrack}
             onChange={(e) => setFilterTrack(e.target.value)}
-            className="flex-1 bg-neutral-900 border border-neutral-800 rounded px-2 py-1 text-neutral-300 placeholder-neutral-600 focus:outline-none focus:border-neutral-700"
-          />
-          <input 
-            type="text"
-            placeholder="Filter rider..."
+            className="flex-1 bg-neutral-900 border border-neutral-800 rounded px-2 py-1.5 text-xs text-neutral-300 focus:outline-none focus:border-neutral-700 truncate"
+          >
+            <option value="">All Tracks</option>
+            {allTracksList.map(t => (
+              <option key={t} value={t}>{t}</option>
+            ))}
+          </select>
+
+          <select 
             value={filterRider}
             onChange={(e) => setFilterRider(e.target.value)}
-            className="flex-1 bg-neutral-900 border border-neutral-800 rounded px-2 py-1 text-neutral-300 placeholder-neutral-600 focus:outline-none focus:border-neutral-700"
-          />
+            className="flex-1 bg-neutral-900 border border-neutral-800 rounded px-2 py-1.5 text-xs text-neutral-300 focus:outline-none focus:border-neutral-700 truncate"
+          >
+            <option value="">All Riders</option>
+            {allRidersList.map(r => (
+              <option key={r} value={r}>{r}</option>
+            ))}
+          </select>
         </div>
-        {loading && <div className="text-xs text-neutral-500 text-center">Loading...</div>}
+
+        {loading && <div className="text-[11px] text-neutral-500 text-center py-0.5">Loading sessions...</div>}
       </div>
 
+      {/* Two-Level Hierarchical List: Day -> Session */}
       <div className="flex-1 overflow-y-visible md:overflow-y-auto">
-        {sessions.length === 0 && !loading ? (
+        {dayGroups.length === 0 && !loading ? (
           <div className="p-8 text-center text-neutral-500 text-sm">
             No sessions found matching filters.
           </div>
         ) : (
-          sessions.map(session => {
-            const isExpanded = session.id === currentSessionId;
-            
+          dayGroups.map(group => {
+            const isDayExpanded = expandedDays.has(group.dateKey);
+
             return (
-              <div key={session.id} className="border-b border-neutral-800">
-                {/* Session Header */}
+              <div key={group.dateKey} className="border-b border-neutral-800">
+                {/* Level 1: Day Header (Collapsible) */}
                 <div 
-                  className={`p-3 flex items-center justify-between cursor-pointer hover:bg-neutral-800 transition-colors ${isExpanded ? 'bg-neutral-800/50 border-l-4 border-emerald-500' : 'border-l-4 border-transparent'}`}
-                  onClick={() => {
-                    if (!isExpanded) {
-                      onSelectSession(session);
-                    }
-                  }}
+                  onClick={() => toggleDay(group.dateKey)}
+                  className="px-3 py-2 bg-neutral-950/80 hover:bg-neutral-900 cursor-pointer flex items-center justify-between text-xs font-semibold text-neutral-300 transition-colors select-none"
                 >
-                  <div className="flex-1 min-w-0">
-                    <div className="flex items-center gap-2 text-sm text-white font-medium mb-1">
-                      {isExpanded ? <ChevronDown className="w-4 h-4 text-emerald-500" /> : <ChevronRight className="w-4 h-4 text-neutral-500" />}
-                      {(() => {
-                        const d = new Date(session.start_time);
-                        const pad = (n: number) => n.toString().padStart(2, '0');
-                        return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
-                      })()}
-                    </div>
-                    <div className="text-xs text-neutral-400 pl-6 flex flex-wrap gap-3 items-center">
-                      <span>🏍️ {session.rider_name || 'No Rider'}</span>
-                      {session.best_lap_time && <span className="text-emerald-400 font-medium">⏱️ {(session.best_lap_time / 1000).toFixed(2)}s</span>}
-                      
-                      {isExpanded && (
-                        <>
-                          <span className="flex items-center gap-1">
-                            <Clock className="w-3 h-3" />
-                            {(() => {
-                              const ms = new Date(session.end_time).getTime() - new Date(session.start_time).getTime();
-                              const mins = Math.floor(ms / 60000);
-                              const secs = Math.floor((ms % 60000) / 1000);
-                              return `${mins}m ${secs}s`;
-                            })()}
-                          </span>
-                          {trackPoints.length > 1 && (
-                            <span className="flex items-center gap-1">
-                              <MapIcon className="w-3 h-3" />
-                              {(() => {
-                                const pts = trackPoints.filter(p => p.lng && p.lat).map(p => [p.lng, p.lat]);
-                                if (pts.length < 2) return "0 km";
-                                const line = turf.lineString(pts);
-                                return `${turf.length(line, { units: 'kilometers' }).toFixed(1)} km`;
-                              })()}
-                            </span>
-                          )}
-                        </>
-                      )}
-                    </div>
+                  <div className="flex items-center gap-2">
+                    {isDayExpanded ? (
+                      <ChevronDown className="w-4 h-4 text-emerald-400 shrink-0" />
+                    ) : (
+                      <ChevronRight className="w-4 h-4 text-neutral-500 shrink-0" />
+                    )}
+                    <span className="font-mono text-neutral-200">{group.dateKey}</span>
                   </div>
-                  <button 
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      setEditingSession(session);
-                      setEditRider(session.rider_name || "");
-                      setEditBike(session.bike_name || "");
-                      setEditNotes(session.notes || "");
-                    }} 
-                    className="p-2 text-neutral-500 hover:text-white hover:bg-neutral-700 rounded transition-colors"
-                    title="Edit Session"
-                  >
-                    <Edit2 className="w-4 h-4" />
-                  </button>
+                  <div className="flex items-center gap-2 text-[11px] text-neutral-500 font-normal">
+                    <span>{group.sessions.length} {group.sessions.length === 1 ? 'session' : 'sessions'}</span>
+                  </div>
                 </div>
 
-                {/* Expanded Laps Area */}
-                {isExpanded && (
-                  <div className="bg-neutral-950/50 border-t border-neutral-800/50 pb-2 flex flex-col">
+                {/* Level 2: Sessions under Day */}
+                {isDayExpanded && (
+                  <div className="divide-y divide-neutral-800/60 bg-neutral-900/30">
+                    {group.sessions.map(session => {
+                      const isCurrent = session.id === currentSessionId;
+                      const isExpanded = session.id === expandedSessionId;
 
-                    {session.notes && (
-                      <div className="px-4 py-3 border-b border-neutral-800/50">
-                        <span className="text-xs font-semibold text-neutral-500 uppercase">Notes</span>
-                        <p className="text-sm text-neutral-300 mt-1 whitespace-pre-wrap">{session.notes}</p>
-                      </div>
-                    )}
-                    
-                    {laps.length === 0 ? (
-                      <div className="p-4 text-center text-xs text-neutral-500">No laps detected in this session.</div>
-                    ) : (
-                      <div className="flex flex-col">
-                        
-                        {/* Sub-tab Navigation */}
-                        <div className="flex border-b border-neutral-800 bg-neutral-900/60 text-xs font-medium">
-                          <button
-                            onClick={() => setTelemetrySubTab('laps')}
-                            className={`flex-1 py-2 text-center transition-colors ${telemetrySubTab === 'laps' ? 'text-emerald-400 border-b-2 border-emerald-400 font-bold bg-neutral-900' : 'text-neutral-400 hover:text-white'}`}
-                          >
-                            Laps ({laps.length})
-                          </button>
-                          <button
-                            onClick={() => setTelemetrySubTab('sectors')}
-                            className={`flex-1 py-2 text-center transition-colors ${telemetrySubTab === 'sectors' ? 'text-amber-400 border-b-2 border-amber-400 font-bold bg-neutral-900' : 'text-neutral-400 hover:text-white'}`}
-                          >
-                            Sectors
-                          </button>
-                          <button
-                            onClick={() => setTelemetrySubTab('turns')}
-                            className={`flex-1 py-2 text-center transition-colors ${telemetrySubTab === 'turns' ? 'text-purple-400 border-b-2 border-purple-400 font-bold bg-neutral-900' : 'text-neutral-400 hover:text-white'}`}
-                          >
-                            Turns
-                          </button>
-                        </div>
+                      const sessionDate = session.start_time ? new Date(session.start_time) : null;
+                      const timeStr = sessionDate 
+                        ? `${pad(sessionDate.getHours())}:${pad(sessionDate.getMinutes())}` 
+                        : '--:--';
 
-                        {/* Top bar with Show All option */}
-                        <div className="flex justify-between items-center px-4 pt-2 pb-1">
-                          <span className="text-[11px] font-semibold text-neutral-500 uppercase">
-                            {telemetrySubTab === 'laps' && 'Lap Summary'}
-                            {telemetrySubTab === 'sectors' && 'Sector Splits'}
-                            {telemetrySubTab === 'turns' && (selectedLap ? `Lap ${selectedLap} Corners` : 'Corners Analysis')}
-                          </span>
-                          {selectedLap !== null && (
-                            <button onClick={() => onSelectLap(null)} className="text-[10px] text-neutral-400 hover:text-white bg-neutral-800 px-2 py-0.5 rounded">
-                              Show All Laps
+                      return (
+                        <div key={session.id} className="border-l-2 border-neutral-800">
+                          {/* Session Item Header */}
+                          <div 
+                            className={`pl-5 pr-3 py-2 flex items-center justify-between cursor-pointer hover:bg-neutral-800/70 transition-colors ${
+                              isExpanded 
+                                ? 'bg-neutral-800/60 border-l-4 border-emerald-500' 
+                                : isCurrent 
+                                ? 'bg-neutral-900/80 border-l-4 border-emerald-500/50' 
+                                : 'border-l-4 border-transparent'
+                            }`}
+                            onClick={() => {
+                              if (isExpanded) {
+                                setExpandedSessionId(null);
+                              } else {
+                                setExpandedSessionId(session.id);
+                                if (session.id !== currentSessionId) {
+                                  onSelectSession(session);
+                                }
+                              }
+                            }}
+                          >
+                            <div className="flex-1 min-w-0">
+                              <div className="flex items-center gap-2 text-xs font-medium text-white mb-0.5">
+                                {isExpanded ? (
+                                  <ChevronDown className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                                ) : (
+                                  <ChevronRight className="w-3.5 h-3.5 text-neutral-500 shrink-0" />
+                                )}
+                                <span className="font-mono font-bold text-emerald-400">
+                                  {timeStr}
+                                </span>
+                                {session.rider_name && (
+                                  <span className="text-[11px] text-neutral-400 truncate">
+                                    🏍️ {session.rider_name}
+                                  </span>
+                                )}
+                                {(() => {
+                                  const displayBestLap = (isCurrent && bestLapMs !== Infinity)
+                                    ? bestLapMs
+                                    : session.best_lap_time;
+                                  if (!displayBestLap) return null;
+                                  return (
+                                    <span className="text-[11px] text-emerald-400 font-mono font-medium ml-auto mr-1">
+                                      ⏱️ {(displayBestLap / 1000).toFixed(2)}s
+                                    </span>
+                                  );
+                                })()}
+                              </div>
+                              
+                              {isExpanded && (
+                                <div className="text-[11px] text-neutral-400 pl-5 flex flex-wrap gap-2.5 items-center mt-1">
+                                  {session.bike_name && <span>{session.bike_name}</span>}
+                                  <span className="flex items-center gap-1">
+                                    <Clock className="w-3 h-3 text-neutral-500" />
+                                    {(() => {
+                                      const ms = new Date(session.end_time).getTime() - new Date(session.start_time).getTime();
+                                      const mins = Math.floor(ms / 60000);
+                                      const secs = Math.floor((ms % 60000) / 1000);
+                                      return `${mins}m ${secs}s`;
+                                    })()}
+                                  </span>
+                                  {isCurrent && trackPoints.length > 1 && (
+                                    <span className="flex items-center gap-1">
+                                      <MapIcon className="w-3 h-3 text-neutral-500" />
+                                      {(() => {
+                                        const pts = trackPoints.filter(p => p.lng && p.lat).map(p => [p.lng, p.lat]);
+                                        if (pts.length < 2) return "0 km";
+                                        const line = turf.lineString(pts);
+                                        return `${turf.length(line, { units: 'kilometers' }).toFixed(1)} km`;
+                                      })()}
+                                    </span>
+                                  )}
+                                </div>
+                              )}
+                            </div>
+
+                            <button 
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setEditingSession(session);
+                                setEditRider(session.rider_name || "");
+                                setEditBike(session.bike_name || "");
+                                setEditNotes(session.notes || "");
+                              }} 
+                              className="p-1.5 text-neutral-500 hover:text-white hover:bg-neutral-700/80 rounded transition-colors ml-1 shrink-0"
+                              title="Edit Session"
+                            >
+                              <Edit2 className="w-3.5 h-3.5" />
                             </button>
+                          </div>
+
+                          {/* Expanded Laps Area */}
+                          {isExpanded && (
+                            <div className="bg-neutral-950/70 border-t border-neutral-800/60 pb-2 flex flex-col">
+                              {session.notes && (
+                                <div className="px-4 py-2 border-b border-neutral-800/50">
+                                  <span className="text-[10px] font-semibold text-neutral-500 uppercase">Notes</span>
+                                  <p className="text-xs text-neutral-300 mt-0.5 whitespace-pre-wrap">{session.notes}</p>
+                                </div>
+                              )}
+
+                              {/* Laps List Header */}
+                              <div className="flex justify-between items-center px-4 pt-2.5 pb-1 border-b border-neutral-800/40">
+                                <span className="text-[11px] font-semibold text-neutral-400 uppercase tracking-wide">
+                                  Laps ({laps.length})
+                                </span>
+                                {selectedLap !== null && (
+                                  <button 
+                                    onClick={() => onSelectLap(null)} 
+                                    className="text-[10px] text-neutral-400 hover:text-white bg-neutral-800 px-2 py-0.5 rounded transition-colors"
+                                  >
+                                    All Laps
+                                  </button>
+                                )}
+                              </div>
+
+                              {/* Laps Rows */}
+                              {laps.length === 0 ? (
+                                <div className="p-4 text-center text-xs text-neutral-500">No laps detected in this session.</div>
+                              ) : (
+                                <div className="divide-y divide-neutral-900">
+                                  {laps.map(lap => {
+                                    const isSelected = selectedLap === lap.lapNumber;
+                                    const isPreOrPost = lap.lapType === 'pre-lap' || lap.lapType === 'post-lap' || lap.lapNumber <= 0;
+                                    const isBestLap = !isPreOrPost && lap.lapTimeMs === bestLapMs;
+                                    const lapLabel = lap.label || (lap.lapType === 'pre-lap' ? 'PRE-LAP' : lap.lapType === 'post-lap' ? 'POST-LAP' : `LAP ${lap.lapNumber}`);
+                                    const lapColor = getLapColor(lap.lapNumber, lap.lapType);
+                                    
+                                    return (
+                                      <div 
+                                        key={lap.lapNumber}
+                                        onClick={() => onSelectLap(isSelected ? null : lap.lapNumber)}
+                                        className={`px-4 py-2 cursor-pointer transition-colors border-l-2 ${
+                                          isSelected 
+                                            ? (lapsByColor ? 'bg-neutral-800/80 font-bold' : 'bg-red-900/20 border-red-500') 
+                                            : 'hover:bg-neutral-800/50 border-transparent'
+                                        }`}
+                                        style={isSelected && lapsByColor ? { borderLeftColor: lapColor } : undefined}
+                                      >
+                                        <div className="flex justify-between items-baseline mb-1">
+                                          <div className="flex items-center gap-2">
+                                            {lapsByColor && (
+                                              <span 
+                                                className="w-2.5 h-2.5 rounded-full inline-block shrink-0 shadow-sm" 
+                                                style={{ backgroundColor: lapColor }}
+                                                title={lapLabel}
+                                              />
+                                            )}
+                                            <span className={`text-xs font-semibold ${isPreOrPost ? 'text-neutral-400 font-mono text-[11px] uppercase tracking-wider' : 'text-neutral-300'}`}>
+                                              {lapLabel}
+                                            </span>
+                                            {isBestLap && <span className="px-1.5 py-0.5 text-[9px] font-bold text-emerald-900 bg-emerald-500 rounded">BEST</span>}
+                                          </div>
+                                          <div className={`text-sm font-mono font-bold ${isBestLap ? 'text-emerald-400' : isPreOrPost ? 'text-neutral-400' : 'text-neutral-200'}`}>
+                                            {formatLapTime(lap.lapTimeMs)}
+                                          </div>
+                                        </div>
+                                        
+                                        <div className="flex gap-4">
+                                          <div className="flex items-center gap-1 text-[10px] text-neutral-500">
+                                            <TrendingUp className="w-3 h-3" />
+                                            <span className="font-mono">{lap.maxSpeedKmH.toFixed(1)} km/h</span>
+                                          </div>
+                                          <div className="flex items-center gap-1 text-[10px] text-neutral-500">
+                                            <Gauge className="w-3 h-3" />
+                                            <span className="font-mono">{lap.avgSpeedKmH.toFixed(1)} km/h</span>
+                                          </div>
+                                        </div>
+                                      </div>
+                                    );
+                                  })}
+                                </div>
+                              )}
+                            </div>
                           )}
                         </div>
-
-                        {/* SUB-VIEW 1: LAPS */}
-                        {telemetrySubTab === 'laps' && (
-                          <div className="divide-y divide-neutral-900">
-                            {laps.map(lap => {
-                              const isSelected = selectedLap === lap.lapNumber;
-                              const isBestLap = lap.lapTimeMs === bestLapMs;
-                              
-                              return (
-                                <div 
-                                  key={lap.lapNumber}
-                                  onClick={() => onSelectLap(isSelected ? null : lap.lapNumber)}
-                                  className={`px-4 py-2 cursor-pointer transition-colors border-l-2 ${isSelected ? 'bg-red-900/20 border-red-500' : 'hover:bg-neutral-800/50 border-transparent'}`}
-                                >
-                                  <div className="flex justify-between items-baseline mb-1">
-                                    <div className="flex items-center gap-2">
-                                      <span className="text-xs font-medium text-neutral-400">LAP {lap.lapNumber}</span>
-                                      {isBestLap && <span className="px-1.5 py-0.5 text-[9px] font-bold text-emerald-900 bg-emerald-500 rounded">BEST</span>}
-                                    </div>
-                                    <div className={`text-sm font-mono font-bold ${isBestLap ? 'text-emerald-400' : 'text-neutral-200'}`}>
-                                      {formatLapTime(lap.lapTimeMs)}
-                                    </div>
-                                  </div>
-                                  
-                                  <div className="flex gap-4">
-                                    <div className="flex items-center gap-1 text-[10px] text-neutral-500">
-                                      <TrendingUp className="w-3 h-3" />
-                                      <span className="font-mono">{lap.maxSpeedKmH.toFixed(1)} km/h</span>
-                                    </div>
-                                    <div className="flex items-center gap-1 text-[10px] text-neutral-500">
-                                      <Gauge className="w-3 h-3" />
-                                      <span className="font-mono">{lap.avgSpeedKmH.toFixed(1)} km/h</span>
-                                    </div>
-                                  </div>
-                                </div>
-                              );
-                            })}
-                          </div>
-                        )}
-
-                        {/* SUB-VIEW 2: SECTORS */}
-                        {telemetrySubTab === 'sectors' && (
-                          <div className="p-2 space-y-2">
-                            {/* Theoretical Best Banner */}
-                            {theoreticalBest && (
-                              <div className="bg-amber-950/30 border border-amber-500/30 rounded p-2.5 text-xs">
-                                <div className="text-[10px] text-amber-400 font-semibold uppercase tracking-wider">Theoretical Best Lap</div>
-                                <div className="text-lg font-mono font-bold text-amber-300 mt-0.5">
-                                  {formatLapTime(theoreticalBest.optimalLapTimeMs)}
-                                </div>
-                                <div className="flex gap-2 text-[10px] text-neutral-400 mt-1">
-                                  {theoreticalBest.bestSectorsMs.map((sTime, idx) => (
-                                    <span key={idx} className="bg-amber-900/40 px-1.5 py-0.5 rounded text-amber-200 font-mono">
-                                      S{idx + 1}: {formatSectorTime(sTime)}s
-                                    </span>
-                                  ))}
-                                </div>
-                              </div>
-                            )}
-
-                            {/* Sector Splits Table */}
-                            {numSectors <= 1 ? (
-                              <div className="text-center py-4 text-xs text-neutral-500">
-                                No sector splits configured for this track. Use Track Editor to add split gates.
-                              </div>
-                            ) : (
-                              <div className="space-y-1.5">
-                                {laps.map(lap => {
-                                  const isSelected = selectedLap === lap.lapNumber;
-                                  return (
-                                    <div 
-                                      key={lap.lapNumber}
-                                      onClick={() => onSelectLap(isSelected ? null : lap.lapNumber)}
-                                      className={`p-2 rounded border cursor-pointer text-xs transition-colors ${isSelected ? 'bg-amber-950/20 border-amber-500' : 'bg-neutral-900/60 border-neutral-800 hover:border-neutral-700'}`}
-                                    >
-                                      <div className="flex justify-between items-center mb-1">
-                                        <span className="font-semibold text-neutral-300">Lap {lap.lapNumber}</span>
-                                        <span className="font-mono text-neutral-200">{formatLapTime(lap.lapTimeMs)}</span>
-                                      </div>
-                                      <div className="grid grid-cols-3 gap-1">
-                                        {lap.sectorTimesMs.map((sTime, sIdx) => {
-                                          const isBestSector = theoreticalBest?.bestSectorsMs[sIdx] === sTime && sTime !== null;
-                                          return (
-                                            <div key={sIdx} className={`p-1 rounded text-center font-mono text-[10px] ${isBestSector ? 'bg-purple-900/50 text-purple-300 font-bold border border-purple-500/40' : 'bg-neutral-950 text-neutral-400'}`}>
-                                              <div className="text-[9px] text-neutral-500">S{sIdx + 1}</div>
-                                              <div>{formatSectorTime(sTime)}s</div>
-                                            </div>
-                                          );
-                                        })}
-                                      </div>
-                                    </div>
-                                  );
-                                })}
-                              </div>
-                            )}
-                          </div>
-                        )}
-
-                        {/* SUB-VIEW 3: TURNS */}
-                        {telemetrySubTab === 'turns' && (
-                          <div className="p-2 space-y-2">
-                            {(!currentTrack?.turns || currentTrack.turns.length === 0) ? (
-                              <div className="text-center py-6 text-xs text-neutral-500">
-                                <Route className="w-6 h-6 mx-auto mb-2 opacity-30 text-purple-400" />
-                                <p>No turns configured for this track.</p>
-                                <p className="text-[10px] mt-1 text-neutral-600">Open Track Editor to define corner numbers, apexes, and gates.</p>
-                              </div>
-                            ) : turnMetrics.length === 0 ? (
-                              <div className="text-center py-6 text-xs text-neutral-500">
-                                <p>No corner telemetry recorded for selected lap.</p>
-                                <p className="text-[10px] mt-1">Select a lap from the list to analyze its cornering.</p>
-                              </div>
-                            ) : (
-                              <div className="space-y-2">
-                                {turnMetrics.map(tm => {
-                                  const isTurnSelected = selectedTurnId === tm.turnId;
-                                  return (
-                                    <div
-                                      key={tm.turnId}
-                                      onClick={() => onSelectTurn && onSelectTurn(isTurnSelected ? null : tm.turnId)}
-                                      className={`p-2.5 rounded-lg border text-xs cursor-pointer transition-colors ${isTurnSelected ? 'bg-purple-950/30 border-purple-500' : 'bg-neutral-900/60 border-neutral-800 hover:border-neutral-700'}`}
-                                    >
-                                      {/* Turn Header */}
-                                      <div className="flex items-center justify-between mb-2">
-                                        <div className="flex items-center gap-1.5">
-                                          <span className="font-bold text-purple-300">T{tm.turnNumber}</span>
-                                          <span className="text-[11px] text-neutral-300 truncate max-w-[130px]">{tm.name}</span>
-                                          <span className={`text-[9px] px-1 py-0.2 rounded font-bold ${tm.direction === 'left' ? 'bg-blue-900/60 text-blue-300' : 'bg-orange-900/60 text-orange-300'}`}>
-                                            {tm.direction === 'left' ? 'LEFT' : 'RIGHT'}
-                                          </span>
-                                        </div>
-
-                                        {/* Apex Timing Badge */}
-                                        <span className={`text-[9px] font-bold px-1.5 py-0.5 rounded uppercase ${
-                                          tm.apexType === 'mid' ? 'bg-emerald-950 text-emerald-300 border border-emerald-500/30' :
-                                          tm.apexType === 'early' ? 'bg-amber-950 text-amber-300 border border-amber-500/30' :
-                                          'bg-blue-950 text-blue-300 border border-blue-500/30'
-                                        }`}>
-                                          {tm.apexType} apex
-                                        </span>
-                                      </div>
-
-                                      {/* Speeds Grid */}
-                                      <div className="grid grid-cols-3 gap-1 bg-neutral-950 p-1.5 rounded border border-neutral-800 text-center font-mono">
-                                        <div>
-                                          <div className="text-[9px] text-cyan-400">Entry</div>
-                                          <div className="font-bold text-white">{tm.entrySpeedKmH.toFixed(1)}</div>
-                                          {tm.deltaEntrySpeedKmH !== undefined && (
-                                            <div className={`text-[8px] ${tm.deltaEntrySpeedKmH >= 0 ? 'text-emerald-400' : 'text-red-400'}`}>
-                                              {tm.deltaEntrySpeedKmH >= 0 ? `+${tm.deltaEntrySpeedKmH.toFixed(1)}` : tm.deltaEntrySpeedKmH.toFixed(1)}
-                                            </div>
-                                          )}
-                                        </div>
-                                        <div>
-                                          <div className="text-[9px] text-purple-400">Lowest (Apex)</div>
-                                          <div className="font-bold text-white">{tm.minSpeedKmH.toFixed(1)}</div>
-                                          {tm.deltaMinSpeedKmH !== undefined && (
-                                            <div className={`text-[8px] ${tm.deltaMinSpeedKmH >= 0 ? 'text-emerald-400' : 'text-red-400'}`}>
-                                              {tm.deltaMinSpeedKmH >= 0 ? `+${tm.deltaMinSpeedKmH.toFixed(1)}` : tm.deltaMinSpeedKmH.toFixed(1)}
-                                            </div>
-                                          )}
-                                        </div>
-                                        <div>
-                                          <div className="text-[9px] text-orange-400">Exit</div>
-                                          <div className="font-bold text-white">{tm.exitSpeedKmH.toFixed(1)}</div>
-                                          {tm.deltaExitSpeedKmH !== undefined && (
-                                            <div className={`text-[8px] ${tm.deltaExitSpeedKmH >= 0 ? 'text-emerald-400' : 'text-red-400'}`}>
-                                              {tm.deltaExitSpeedKmH >= 0 ? `+${tm.deltaExitSpeedKmH.toFixed(1)}` : tm.deltaExitSpeedKmH.toFixed(1)}
-                                            </div>
-                                          )}
-                                        </div>
-                                      </div>
-
-                                      {/* Apex Distance */}
-                                      <div className="flex justify-between items-center mt-2 text-[11px] text-neutral-400">
-                                        <span className="flex items-center gap-1">
-                                          <Crosshair className="w-3 h-3 text-purple-400" />
-                                          Apex Curb Dist:
-                                        </span>
-                                        <span className="font-mono text-neutral-200 font-semibold">
-                                          {tm.apexDistanceMeters.toFixed(1)} m
-                                        </span>
-                                      </div>
-
-                                      {/* Guidance Alerts (If Reference Line Active) */}
-                                      {tm.guidanceAlerts && tm.guidanceAlerts.length > 0 && (
-                                        <div className="mt-2 pt-1.5 border-t border-neutral-800 space-y-1">
-                                          {tm.guidanceAlerts.map((alert, aIdx) => (
-                                            <div key={aIdx} className="flex items-center gap-1 text-[10px] text-amber-300 bg-amber-950/20 px-1.5 py-0.5 rounded">
-                                              <AlertCircle className="w-3 h-3 flex-shrink-0 text-amber-400" />
-                                              <span>{alert}</span>
-                                            </div>
-                                          ))}
-                                        </div>
-                                      )}
-
-                                    </div>
-                                  );
-                                })}
-                              </div>
-                            )}
-                          </div>
-                        )}
-
-                      </div>
-                    )}
+                      );
+                    })}
                   </div>
                 )}
               </div>

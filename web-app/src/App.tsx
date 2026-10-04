@@ -1,11 +1,12 @@
-import { useState, useRef, useMemo } from 'react';
-import { Upload, Timer, Edit2, X, AlertTriangle } from 'lucide-react';
+import { useState, useRef, useMemo, useEffect } from 'react';
+import { Upload, Timer, X, AlertTriangle } from 'lucide-react';
 import type { TrackPoint } from './utils/telemetryParser';
 import { detectLaps, generateGateLine } from './utils/lapTimer';
 import type { Lap, GateDef } from './utils/lapTimer';
-import { findNearbyTrack, saveTrack, editTrack, normalizeTrack } from './utils/trackManager';
+import { findNearbyTrack, saveTrack, editTrack, normalizeTrack, getEffectiveReferenceLine } from './utils/trackManager';
 import type { SavedTrack } from './utils/trackManager';
 import { analyzeLapTurns } from './utils/turnAnalyzer';
+import { analyzeLapSectors } from './utils/sectorAnalyzer';
 
 import TrackMap from './components/TrackMap';
 import TelemetryChart from './components/TelemetryChart';
@@ -13,8 +14,12 @@ import TrackEditor from './components/TrackEditor';
 import ConfigPanel from './components/ConfigPanel';
 import SessionSidebar from './components/SessionSidebar';
 import StatisticsTab from './components/StatisticsTab';
-import { uploadSession, fetchSessionData, updateSession, deleteSession } from './utils/api';
+import TurnDashboard from './components/TurnDashboard';
+import SectorDashboard from './components/SectorDashboard';
+import { uploadSession, fetchSessionData, fetchSessions, updateSession, deleteSession } from './utils/api';
 import type { SessionMeta } from './utils/api';
+import type { DisplayOptions } from './utils/displayOptions';
+import { loadDisplayOptions, saveDisplayOptions } from './utils/displayOptions';
 
 export default function App() {
   const [trackPoints, setTrackPoints] = useState<TrackPoint[]>([]);
@@ -40,12 +45,98 @@ export default function App() {
   const [showTrackLayout, setShowTrackLayout] = useState<boolean>(false);
 
   // Tabs & Navigation
-  const [activeTab, setActiveTab] = useState<'telemetry' | 'stats' | 'config'>('telemetry');
+  const [activeTab, setActiveTab] = useState<'laps' | 'turns' | 'sectors' | 'stats' | 'config'>('laps');
+  const [focusScope, setFocusScope] = useState<'day' | 'session' | 'lap'>('session');
+  const [selectedSectorNumber, setSelectedSectorNumber] = useState<number>(1);
   const [refreshTrigger, setRefreshTrigger] = useState(0);
+
+  // Display Options
+  const [displayOptions, setDisplayOptions] = useState<DisplayOptions>(loadDisplayOptions);
+
+  const handleUpdateDisplayOptions = (patch: Partial<DisplayOptions>) => {
+    setDisplayOptions(prev => {
+      const updated = { ...prev, ...patch };
+      saveDisplayOptions(updated);
+      return updated;
+    });
+  };
+
+  const [allSessionsList, setAllSessionsList] = useState<SessionMeta[]>([]);
+  const [daySessionsData, setDaySessionsData] = useState<{ session: SessionMeta; laps: Lap[]; points: TrackPoint[] }[]>([]);
 
   const [zoomWindow, setZoomWindow] = useState<[number, number] | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [currentSessionId, setCurrentSessionId] = useState<string | null>(null);
+  const initialAutoLoadDone = useRef(false);
+
+  // Aggregate sibling sessions for the active date (for "Entire Day" focus)
+  useEffect(() => {
+    const loadDaySessions = async () => {
+      if (!currentSessionId || allSessionsList.length === 0) {
+        setDaySessionsData([]);
+        return;
+      }
+
+      const activeSession = allSessionsList.find(s => s.id === currentSessionId);
+      if (!activeSession || !activeSession.start_time) {
+        setDaySessionsData([]);
+        return;
+      }
+
+      const pad = (n: number) => n.toString().padStart(2, '0');
+      const d = new Date(activeSession.start_time);
+      const targetDate = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+
+      const matched = allSessionsList.filter(s => {
+        if (!s.start_time) return false;
+        const sd = new Date(s.start_time);
+        return `${sd.getFullYear()}-${pad(sd.getMonth() + 1)}-${pad(sd.getDate())}` === targetDate;
+      });
+
+      const results: { session: SessionMeta; laps: Lap[]; points: TrackPoint[] }[] = [];
+
+      for (const s of matched) {
+        if (s.id === currentSessionId) {
+          results.push({ session: s, laps, points: trackPoints });
+        } else {
+          try {
+            const pts = await fetchSessionData(s.id);
+            let sLaps: Lap[] = [];
+            if (activeTrack) {
+              const sfGate: GateDef = {
+                id: activeTrack.id,
+                bearing: activeTrack.startFinish.bearing,
+                line: generateGateLine(activeTrack.startFinish.centerLngLat, activeTrack.startFinish.bearing, activeTrack.startFinish.widthMeters)
+              };
+              const sectorGates: GateDef[] = (activeTrack.sectors || [])
+                .map((sec): GateDef | null => {
+                  const turn = (activeTrack.turns || []).find(t => t.id === sec.turnId);
+                  if (!turn) return null;
+                  const gate = sec.boundary === 'entry' ? turn.entryGate : turn.exitGate;
+                  if (!gate) return null;
+                  return {
+                    id: sec.id,
+                    bearing: gate.bearing,
+                    widthMeters: gate.widthMeters,
+                    line: generateGateLine(gate.centerLngLat, gate.bearing, gate.widthMeters)
+                  };
+                })
+                .filter((g): g is GateDef => g !== null);
+
+              sLaps = detectLaps(pts, sfGate, sectorGates);
+            }
+            results.push({ session: s, laps: sLaps, points: pts });
+          } catch (e) {
+            console.error("Failed to load sibling session", s.id, e);
+          }
+        }
+      }
+
+      setDaySessionsData(results);
+    };
+
+    loadDaySessions();
+  }, [currentSessionId, allSessionsList, laps, activeTrack, trackPoints]);
 
   const processLaps = async (points: TrackPoint[], track: SavedTrack | null, overrideSessionId?: string) => {
     if (!track) {
@@ -77,27 +168,25 @@ export default function App() {
     const detectedLaps = detectLaps(points, sfGate, sectorGates);
     setLaps(detectedLaps);
 
-    // Update backend with new stats if we have a session ID
+    // Update backend with new stats if we have a session ID (strictly regular laps)
     const targetSessionId = overrideSessionId || currentSessionId;
-    if (targetSessionId && detectedLaps.length > 0) {
-      let bestLapTime = Infinity;
-      for (const lap of detectedLaps) {
-        if (lap.lapTimeMs > 0 && lap.lapTimeMs < bestLapTime) {
-          bestLapTime = lap.lapTimeMs;
-        }
-      }
-      
-      if (bestLapTime !== Infinity) {
-        try {
-          await updateSession(targetSessionId, { 
-            best_lap_time: bestLapTime,
-            lap_count: detectedLaps.length,
-            track_name: track?.name || undefined
-          });
-          setRefreshTrigger(prev => prev + 1);
-        } catch (e) {
-          console.error("Failed to update session stats", e);
-        }
+    if (targetSessionId) {
+      const regularLaps = detectedLaps.filter(
+        l => l.lapType !== 'pre-lap' && l.lapType !== 'post-lap' && l.lapNumber > 0 && l.lapTimeMs > 0
+      );
+      const bestLapTime = regularLaps.length > 0 
+        ? Math.min(...regularLaps.map(l => l.lapTimeMs)) 
+        : null;
+
+      try {
+        await updateSession(targetSessionId, { 
+          best_lap_time: bestLapTime,
+          lap_count: regularLaps.length,
+          track_name: track?.name || undefined
+        });
+        setRefreshTrigger(prev => prev + 1);
+      } catch (e) {
+        console.error("Failed to update session stats", e);
       }
     }
   };
@@ -173,6 +262,8 @@ export default function App() {
 
   const handleSelectSession = async (session: SessionMeta) => {
     try {
+      setFocusScope('session');
+      setSelectedLap(null);
       setCurrentSessionId(session.id);
       const points = await fetchSessionData(session.id);
       await loadSessionPoints(points, session.id);
@@ -181,6 +272,22 @@ export default function App() {
       alert("Failed to load session data.");
     }
   };
+
+  // Load session list and auto-load most recent session on startup
+  useEffect(() => {
+    fetchSessions().then(sessions => {
+      setAllSessionsList(sessions);
+      if (!initialAutoLoadDone.current && sessions.length > 0 && !currentSessionId) {
+        initialAutoLoadDone.current = true;
+        const sorted = [...sessions].sort((a, b) => new Date(b.start_time).getTime() - new Date(a.start_time).getTime());
+        if (sorted[0]) {
+          handleSelectSession(sorted[0]);
+        }
+      }
+    }).catch(err => {
+      console.error("Failed to load sessions on startup:", err);
+    });
+  }, [refreshTrigger]);
 
   // Immediate incorporation of edited track values into current session
   const handleEditorTrackChange = (updatedTrack: SavedTrack) => {
@@ -328,19 +435,131 @@ export default function App() {
     line: generateGateLine(displayTrack.startFinish.centerLngLat, displayTrack.startFinish.bearing, displayTrack.startFinish.widthMeters)
   } : null;
 
-  const visiblePoints = selectedLap !== null 
-    ? laps.find(l => l.lapNumber === selectedLap)?.points || []
-    : trackPoints;
+  const allDayLaps = useMemo(() => {
+    const sorted = [...daySessionsData].sort(
+      (a, b) => new Date(a.session.start_time).getTime() - new Date(b.session.start_time).getTime()
+    );
+    let lapCount = 0;
+    let preCount = 0;
+    let postCount = 0;
+    const combined: Lap[] = [];
 
-  const currentLap = selectedLap !== null 
-    ? laps.find(l => l.lapNumber === selectedLap) 
-    : (laps.length > 0 ? laps.reduce((best, l) => (l.lapTimeMs < best.lapTimeMs ? l : best), laps[0]) : null);
+    for (let sIdx = 0; sIdx < sorted.length; sIdx++) {
+      const d = sorted[sIdx];
+      for (const lap of d.laps) {
+        if (lap.lapType === 'pre-lap') {
+          preCount++;
+          const preNum = preCount === 1 ? 0 : -2 * (preCount - 1);
+          combined.push({
+            ...lap,
+            lapNumber: preNum,
+            label: sorted.length > 1 ? `Pre-Lap (S${sIdx + 1})` : 'Pre-Lap'
+          });
+        } else if (lap.lapType === 'post-lap') {
+          postCount++;
+          const postNum = -(2 * postCount - 1);
+          combined.push({
+            ...lap,
+            lapNumber: postNum,
+            label: sorted.length > 1 ? `Post-Lap (S${sIdx + 1})` : 'Post-Lap'
+          });
+        } else {
+          lapCount++;
+          combined.push({
+            ...lap,
+            lapNumber: lapCount,
+            label: `Lap ${lapCount}`
+          });
+        }
+      }
+    }
+    return combined;
+  }, [daySessionsData]);
+
+  const allDayPoints = useMemo(() => {
+    const pts = daySessionsData.flatMap(d => d.points);
+    pts.sort((a, b) => a.time.getTime() - b.time.getTime());
+    return pts;
+  }, [daySessionsData]);
+
+  const activeLapList = focusScope === 'day' && allDayLaps.length > 0 ? allDayLaps : laps;
+
+  const currentLap = useMemo(() => {
+    if (selectedLap !== null) {
+      return activeLapList.find(l => l.lapNumber === selectedLap) || null;
+    }
+    const regularLaps = activeLapList.filter(l => l.lapNumber > 0 && l.lapType !== 'pre-lap' && l.lapType !== 'post-lap');
+    const candidateList = regularLaps.length > 0 ? regularLaps : activeLapList;
+    return candidateList.length > 0 
+      ? candidateList.reduce((best, l) => (l.lapTimeMs < best.lapTimeMs ? l : best), candidateList[0]) 
+      : null;
+  }, [selectedLap, activeLapList]);
+
+  const visiblePoints = useMemo(() => {
+    if (selectedLap !== null) {
+      const found = activeLapList.find(l => l.lapNumber === selectedLap);
+      return found ? found.points : trackPoints;
+    }
+    if (focusScope === 'day' && allDayPoints.length > 0) {
+      return allDayPoints;
+    }
+    return trackPoints;
+  }, [selectedLap, activeLapList, trackPoints, focusScope, allDayPoints]);
+
+  const activeSession = useMemo(() => {
+    return allSessionsList.find(s => s.id === currentSessionId);
+  }, [allSessionsList, currentSessionId]);
+
+  const activeBikeName = activeSession?.bike_name || null;
+
+  const effectiveRefLine = useMemo(() => {
+    return getEffectiveReferenceLine(displayTrack, activeBikeName);
+  }, [displayTrack, activeBikeName]);
+
+  const enabledTurns = useMemo(() => {
+    return (displayTrack?.turns || []).filter(t => t.enabled !== false);
+  }, [displayTrack?.turns]);
+
+  // Ensure selected turn stays on a valid enabled turn
+  useEffect(() => {
+    if (enabledTurns.length > 0) {
+      if (!selectedTurnId || !enabledTurns.some(t => t.id === selectedTurnId)) {
+        setSelectedTurnId(enabledTurns[0].id);
+      }
+    } else {
+      setSelectedTurnId(null);
+    }
+  }, [enabledTurns, selectedTurnId]);
 
   // Turn metrics for the selected lap
   const turnMetrics = useMemo(() => {
-    if (!displayTrack || !displayTrack.turns || displayTrack.turns.length === 0 || !currentLap) return [];
-    return analyzeLapTurns(currentLap.points, displayTrack.turns, displayTrack.referenceLine);
+    if (!displayTrack || enabledTurns.length === 0 || !currentLap) return [];
+    return analyzeLapTurns(currentLap.points, enabledTurns, effectiveRefLine);
+  }, [displayTrack, enabledTurns, currentLap, effectiveRefLine]);
+
+  // All passes through turns in this session
+  const allSessionTurnMetrics = useMemo(() => {
+    if (enabledTurns.length === 0 || laps.length === 0) return [];
+    return laps.map(l => ({
+      lapNumber: l.lapNumber,
+      metrics: analyzeLapTurns(l.points, enabledTurns, effectiveRefLine)
+    }));
+  }, [enabledTurns, laps, effectiveRefLine]);
+
+  // Sector metrics for current lap
+  const currentSectorMetrics = useMemo(() => {
+    if (!displayTrack || !currentLap) return [];
+    return analyzeLapSectors(currentLap, displayTrack);
   }, [displayTrack, currentLap]);
+
+  // Sector metrics for all laps in session
+  const allSessionSectorMetrics = useMemo(() => {
+    if (!displayTrack || laps.length === 0) return [];
+    return laps.map(l => ({
+      lapNumber: l.lapNumber,
+      metrics: analyzeLapSectors(l, displayTrack)
+    }));
+  }, [displayTrack, laps]);
 
   const activeMapOffset = displayTrack?.mapOffset || { lat: 0, lng: 0 };
 
@@ -348,106 +567,108 @@ export default function App() {
     <div className="flex flex-col h-screen bg-neutral-950 text-white">
       
       {/* Header */}
-      <header className="flex flex-col lg:flex-row items-center justify-between p-3 lg:p-4 bg-neutral-900 border-b border-neutral-800 gap-3 lg:gap-0">
-        <div className="flex flex-col sm:flex-row items-center gap-4 w-full lg:w-auto justify-between lg:justify-start">
-          <div className="flex items-center justify-between w-full sm:w-auto">
-            <div className="flex items-center gap-2">
-              <Timer className="w-6 h-6 text-red-500" />
-              <h1 className="text-xl font-bold tracking-tight">R9 Telemetry</h1>
-            </div>
-            {/* Badge on mobile */}
-            <div className="sm:hidden flex items-center gap-2">
-              {activeTab === 'telemetry' && activeTrack && !isEditing && (
-                <>
-                  <span className="px-3 py-1 text-xs font-semibold text-emerald-900 bg-emerald-500 rounded-full cursor-pointer hover:bg-emerald-400 text-center inline-block max-w-[120px] truncate" onClick={() => setActiveTab('config')}>
-                    📍 {activeTrack.name}
-                  </span>
-                  <label className="flex items-center gap-1 text-xs text-neutral-400 cursor-pointer select-none">
-                    <input
-                      type="checkbox"
-                      checked={showTrackLayout}
-                      onChange={(e) => setShowTrackLayout(e.target.checked)}
-                      className="rounded bg-neutral-800 border-neutral-700 text-emerald-500 focus:ring-0 focus:ring-offset-0 cursor-pointer"
-                    />
-                    <span>Layout</span>
-                  </label>
-                </>
-              )}
-            </div>
-          </div>
+      <header className="flex flex-col sm:flex-row items-center justify-between p-2.5 sm:p-3 bg-neutral-900 border-b border-neutral-800 gap-2.5 sm:gap-4">
+        <input 
+          type="file" 
+          accept=".txt,.csv,.vbo" 
+          className="hidden" 
+          ref={fileInputRef}
+          onChange={handleFileUpload}
+        />
 
-          <div className="flex bg-neutral-800 p-1 rounded-md w-full sm:w-auto overflow-x-auto">
-            <button
-              onClick={() => setActiveTab('telemetry')}
-              className={`flex-1 sm:flex-none px-4 py-1.5 text-sm font-medium rounded whitespace-nowrap transition-colors ${activeTab === 'telemetry' ? 'bg-neutral-700 text-white shadow' : 'text-neutral-400 hover:text-white'}`}
+        {/* Left Side: Branding + Small Upload Session Icon + Track Name + Layout Toggle */}
+        <div className="flex items-center justify-between w-full sm:w-auto gap-2 min-w-0">
+          <div className="flex items-center gap-2 min-w-0">
+            {/* App Title */}
+            <div className="flex items-center gap-1.5 shrink-0">
+              <Timer className="w-5 h-5 sm:w-6 sm:h-6 text-red-500 shrink-0" />
+              <h1 className="text-base sm:text-xl font-bold tracking-tight whitespace-nowrap">R9 Telemetry</h1>
+            </div>
+
+            {/* Small Upload Session Icon Button (Positioned between app name and track name) */}
+            <button 
+              onClick={() => fileInputRef.current?.click()}
+              className="p-1.5 bg-red-600 hover:bg-red-500 active:scale-95 text-white rounded-md transition-all shadow-sm flex items-center justify-center shrink-0"
+              title="Upload Session (.txt, .csv, .vbo)"
+              aria-label="Upload Session"
             >
-              Telemetry
+              <Upload className="w-4 h-4" />
             </button>
-            <button
-              onClick={() => setActiveTab('stats')}
-              className={`flex-1 sm:flex-none px-4 py-1.5 text-sm font-medium rounded whitespace-nowrap transition-colors ${activeTab === 'stats' ? 'bg-neutral-700 text-white shadow' : 'text-neutral-400 hover:text-white'}`}
-            >
-              Statistics
-            </button>
-            <button
-              onClick={() => setActiveTab('config')}
-              className={`flex-1 sm:flex-none px-4 py-1.5 text-sm font-medium rounded whitespace-nowrap transition-colors ${activeTab === 'config' ? 'bg-neutral-700 text-white shadow' : 'text-neutral-400 hover:text-white'}`}
-            >
-              Config
-            </button>
-          </div>
-        </div>
-        
-        <div className="flex flex-wrap items-center justify-center lg:justify-end gap-2 w-full lg:w-auto">
-          {/* Badge on Desktop */}
-          <div className="hidden sm:flex items-center gap-3">
-            {activeTab === 'telemetry' && activeTrack && !isEditing && (
-              <>
-                <span className="px-3 py-1 text-xs font-semibold text-emerald-900 bg-emerald-500 rounded-full cursor-pointer hover:bg-emerald-400 truncate max-w-[200px] inline-block" onClick={() => setActiveTab('config')}>
+
+            {/* Track Name Badge */}
+            {(activeTab === 'laps' || activeTab === 'turns' || activeTab === 'sectors') && activeTrack && !isEditing && (
+              <div className="flex items-center gap-1.5 min-w-0">
+                <span 
+                  className="px-2.5 py-1 text-xs font-semibold text-emerald-900 bg-emerald-500 rounded-full cursor-pointer hover:bg-emerald-400 truncate max-w-[120px] sm:max-w-[200px] inline-block shrink" 
+                  onClick={() => setActiveTab('config')}
+                  title={`Track: ${activeTrack.name} (Click to configure in Config)`}
+                >
                   📍 {activeTrack.name}
                 </span>
-                <label className="flex items-center gap-1.5 text-xs text-neutral-300 hover:text-white cursor-pointer select-none bg-neutral-800/80 px-2 py-1 rounded border border-neutral-700">
+                <label className="flex items-center gap-1 text-[11px] sm:text-xs text-neutral-300 hover:text-white cursor-pointer select-none bg-neutral-800/80 px-2 py-1 rounded border border-neutral-700 shrink-0">
                   <input
                     type="checkbox"
                     checked={showTrackLayout}
                     onChange={(e) => setShowTrackLayout(e.target.checked)}
-                    className="rounded bg-neutral-700 border-neutral-600 text-emerald-500 focus:ring-0 focus:ring-offset-0 cursor-pointer"
+                    className="rounded bg-neutral-700 border-neutral-600 text-emerald-500 focus:ring-0 focus:ring-offset-0 cursor-pointer w-3.5 h-3.5"
                   />
-                  <span>Show Layout</span>
+                  <span className="hidden sm:inline">Show Layout</span>
+                  <span className="sm:hidden">Layout</span>
                 </label>
-              </>
+              </div>
             )}
           </div>
-          {activeTab === 'telemetry' && trackPoints.length > 0 && !isEditing && (
-            <button 
-              onClick={enterEditMode}
-              className="flex items-center gap-2 px-3 py-2 text-sm font-medium transition-colors bg-neutral-800 text-emerald-400 rounded-md hover:bg-neutral-700"
-            >
-              <Edit2 className="w-4 h-4" />
-              {activeTrack ? 'Edit Track' : 'Create Track'}
-            </button>
-          )}
-          <input 
-            type="file" 
-            accept=".txt,.csv,.vbo" 
-            className="hidden" 
-            ref={fileInputRef}
-            onChange={handleFileUpload}
-          />
-          <button 
-            onClick={() => fileInputRef.current?.click()}
-            className="flex items-center gap-2 px-4 py-2 text-sm font-medium transition-colors bg-red-600 rounded-md hover:bg-red-700"
+        </div>
+
+        {/* Right Side: Navigation Tabs */}
+        <div className="flex bg-neutral-800 p-1 rounded-md w-full sm:w-auto overflow-x-auto justify-between sm:justify-start">
+          <button
+            onClick={() => setActiveTab('laps')}
+            className={`flex-1 sm:flex-none px-3.5 sm:px-4 py-1.5 text-xs sm:text-sm font-medium rounded whitespace-nowrap transition-colors ${activeTab === 'laps' ? 'bg-neutral-700 text-white shadow font-semibold' : 'text-neutral-400 hover:text-white'}`}
           >
-            <Upload className="w-4 h-4" />
-            Upload Session
+            Laps
+          </button>
+          <button
+            onClick={() => {
+              setActiveTab('turns');
+              setShowTrackLayout(true);
+              const currentValid = enabledTurns.some(t => t.id === selectedTurnId);
+              if (!currentValid && enabledTurns.length > 0) {
+                setSelectedTurnId(enabledTurns[0].id);
+              }
+            }}
+            className={`flex-1 sm:flex-none px-3.5 sm:px-4 py-1.5 text-xs sm:text-sm font-medium rounded whitespace-nowrap transition-colors ${activeTab === 'turns' ? 'bg-purple-600 text-white shadow font-semibold' : 'text-neutral-400 hover:text-white'}`}
+          >
+            Turns
+          </button>
+          <button
+            onClick={() => {
+              setActiveTab('sectors');
+              setShowTrackLayout(true);
+            }}
+            className={`flex-1 sm:flex-none px-3.5 sm:px-4 py-1.5 text-xs sm:text-sm font-medium rounded whitespace-nowrap transition-colors ${activeTab === 'sectors' ? 'bg-amber-600 text-white shadow font-semibold' : 'text-neutral-400 hover:text-white'}`}
+          >
+            Sectors
+          </button>
+          <button
+            onClick={() => setActiveTab('stats')}
+            className={`flex-1 sm:flex-none px-3.5 sm:px-4 py-1.5 text-xs sm:text-sm font-medium rounded whitespace-nowrap transition-colors ${activeTab === 'stats' ? 'bg-neutral-700 text-white shadow' : 'text-neutral-400 hover:text-white'}`}
+          >
+            Statistics
+          </button>
+          <button
+            onClick={() => setActiveTab('config')}
+            className={`flex-1 sm:flex-none px-3.5 sm:px-4 py-1.5 text-xs sm:text-sm font-medium rounded whitespace-nowrap transition-colors ${activeTab === 'config' ? 'bg-neutral-700 text-white shadow' : 'text-neutral-400 hover:text-white'}`}
+          >
+            Config
           </button>
         </div>
       </header>
 
       <div className="flex flex-col flex-1 min-h-0 overflow-hidden">
-        {activeTab === 'telemetry' && (
+        {(activeTab === 'laps' || activeTab === 'turns' || activeTab === 'sectors') && (
           <div className="flex flex-col flex-1 overflow-y-auto md:overflow-hidden md:flex-row">
-            {/* Main Content Area (Map & Chart) */}
+            {/* Main Content Area (Map & Chart/Dashboard) */}
             <div className="flex flex-col flex-none md:flex-1 min-w-0 border-r border-neutral-800 relative">
               {trackPoints.length === 0 && !activeTrack ? (
                 <div className="absolute inset-0 flex flex-col items-center justify-center text-neutral-500 bg-neutral-950 z-10 min-h-[45vh]">
@@ -458,28 +679,41 @@ export default function App() {
               ) : null}
 
               {/* Map Section (Top/Left) */}
-              <div className="h-[45vh] md:h-auto md:flex-1 relative">
+              <div className={activeTab === 'laps' ? "h-[45vh] md:h-auto md:flex-1 relative" : "h-[35vh] md:h-[45vh] relative"}>
                 <TrackMap 
                   points={visiblePoints}
                   gateDef={activeGateDef}
                   sectors={displayTrack?.sectors || []}
-                  turns={displayTrack?.turns || []}
-                  referenceLine={displayTrack?.referenceLine || null}
+                  turns={isEditing ? (displayTrack?.turns || []) : enabledTurns}
+                  referenceLine={effectiveRefLine || null}
                   selectedTurnId={selectedTurnId}
+                  selectedSectorNumber={selectedSectorNumber}
+                  activeTab={activeTab}
                   showTrackLayout={showTrackLayout}
                   currentTime={currentTime}
                   isEditing={isEditing}
                   editingTarget={editingTarget}
                   mapOffset={activeMapOffset}
-                  focusKey={`${mapFocusKey}_lap_${selectedLap}`}
+                  focusKey={`${mapFocusKey}_${activeTab}_${selectedTurnId}_${selectedSectorNumber}_${selectedLap}_${focusScope}`}
                   highlightRange={zoomWindow}
+                  laps={activeLapList}
+                  lapsByColor={displayOptions.lapsByColor}
+                  selectedLapNumber={selectedLap}
+                  lineWidth={displayOptions.lineWidth}
+                  refLineWidth={displayOptions.refLineWidth}
+                  refLineOpacity={displayOptions.refLineOpacity}
+                  refLineStyle={displayOptions.refLineStyle}
+                  refLineColor={displayOptions.refLineColor}
                   onMapClick={handleMapClick}
                   onCenterDrag={handleCenterDrag}
                   onTurnGateDrag={handleTurnGateDrag}
                   onApexDrag={handleApexDrag}
                 />
                 <div className="absolute p-2 text-xs rounded shadow bg-black/60 top-4 left-4 backdrop-blur-sm pointer-events-none">
-                  <p>{isEditing ? "Drag gates/apex on map or use editor tabs to define turns, sectors, and reference line." : "Select a lap to isolate it, or click Edit Track to configure sectors and turns."}</p>
+                  <p>{isEditing ? "Drag gates/apex on map or use editor tabs to define turns, sectors, and reference line." : 
+                      activeTab === 'turns' ? "Map zoomed to active turn. Select turn or change focus scope." :
+                      activeTab === 'sectors' ? "Map zoomed to active sector. Select sector or change focus scope." :
+                      "Select a lap to isolate it, or open Config to configure sectors and turns."}</p>
                 </div>
 
                 {isEditing && tempTrack && (
@@ -488,6 +722,8 @@ export default function App() {
                      activeLapPoints={visiblePoints}
                      selectedLap={currentLap}
                      laps={laps}
+                     allSessions={allSessionsList}
+                     activeBikeName={activeBikeName}
                      isUpdating={!!activeTrack}
                      activeTab={editorTab}
                      onTabChange={setEditorTab}
@@ -500,30 +736,92 @@ export default function App() {
                 )}
               </div>
               
-              {/* Chart Section (Bottom/Right) */}
-              <div className="h-[25vh] md:h-[30vh] border-t border-neutral-800 p-2 sm:p-4 bg-neutral-900">
-                <TelemetryChart 
-                  points={visiblePoints} 
-                  currentTime={currentTime}
-                  onTimeScrub={setCurrentTime}
-                  onZoomChange={(startIdx, endIdx) => setZoomWindow([startIdx, endIdx])}
-                />
-              </div>
+              {/* Bottom Area: Chart for Laps, Dashboard for Turns or Sectors */}
+              {activeTab === 'laps' && (
+                <div className="h-[25vh] md:h-[30vh] border-t border-neutral-800 p-2 sm:p-4 bg-neutral-900">
+                  <TelemetryChart 
+                    points={visiblePoints} 
+                    currentTime={currentTime}
+                    onTimeScrub={setCurrentTime}
+                    onZoomChange={(startIdx, endIdx) => setZoomWindow([startIdx, endIdx])}
+                    laps={activeLapList}
+                    lapsByColor={displayOptions.lapsByColor}
+                    selectedLapNumber={selectedLap}
+                    removePitTime={displayOptions.removePitTime}
+                    minMovingSpeedKmH={displayOptions.minMovingSpeedKmH}
+                  />
+                </div>
+              )}
+
+              {activeTab === 'turns' && (
+                <div className="flex-1 min-h-[30vh] md:min-h-0 overflow-y-auto bg-neutral-900 border-t border-neutral-800">
+                  <TurnDashboard 
+                    track={displayTrack}
+                    turns={enabledTurns}
+                    selectedTurnId={selectedTurnId}
+                    onSelectTurn={(id) => {
+                      setSelectedTurnId(id);
+                      setMapFocusKey('turn_' + id + '_' + Date.now());
+                    }}
+                    currentLap={currentLap}
+                    selectedLapNumber={selectedLap}
+                    onSelectLap={(lapNum) => {
+                      setSelectedLap(lapNum);
+                      if (lapNum !== null) setFocusScope('lap');
+                    }}
+                    sessionLaps={laps}
+                    turnMetrics={turnMetrics}
+                    allSessionTurnMetrics={allSessionTurnMetrics}
+                    referenceLine={effectiveRefLine}
+                    onOpenTrackEditor={() => {
+                      setActiveTab('config');
+                    }}
+                  />
+                </div>
+              )}
+
+              {activeTab === 'sectors' && (
+                <div className="flex-1 min-h-[30vh] md:min-h-0 overflow-y-auto bg-neutral-900 border-t border-neutral-800">
+                  <SectorDashboard 
+                    track={displayTrack}
+                    selectedSectorNumber={selectedSectorNumber}
+                    onSelectSector={(num) => {
+                      setSelectedSectorNumber(num);
+                      setMapFocusKey('sector_' + num + '_' + Date.now());
+                    }}
+                    focusScope={focusScope}
+                    onSelectScope={setFocusScope}
+                    currentLap={currentLap}
+                    selectedLapNumber={selectedLap}
+                    onSelectLap={(lapNum) => {
+                      setSelectedLap(lapNum);
+                      if (lapNum !== null) setFocusScope('lap');
+                    }}
+                    sessionLaps={laps}
+                    daySessions={daySessionsData}
+                    sectorMetrics={currentSectorMetrics}
+                    allSessionSectorMetrics={allSessionSectorMetrics}
+                    onOpenTrackEditor={() => {
+                      setActiveTab('config');
+                    }}
+                  />
+                </div>
+              )}
             </div>
 
-            {/* Sidebar (Session History & Lap/Turn Analytics) */}
+            {/* Sidebar (Session History & Laps) */}
             <div className="w-full md:w-88 bg-neutral-900 min-h-[30vh] md:min-h-0 z-20">
               <SessionSidebar 
-                currentTrackName={activeTrack?.name || null}
-                currentTrack={displayTrack}
                 currentSessionId={currentSessionId}
                 laps={laps}
                 trackPoints={trackPoints}
                 selectedLap={selectedLap}
-                turnMetrics={turnMetrics}
-                selectedTurnId={selectedTurnId}
-                onSelectLap={setSelectedLap}
-                onSelectTurn={setSelectedTurnId}
+                onSelectLap={(lapNum) => {
+                  setSelectedLap(lapNum);
+                  if (typeof window !== 'undefined' && window.innerWidth < 768 && lapNum !== null) {
+                    window.scrollTo({ top: 0, behavior: 'smooth' });
+                  }
+                }}
                 onSelectSession={handleSelectSession}
                 onClearSession={() => {
                   setTrackPoints([]);
@@ -533,6 +831,7 @@ export default function App() {
                   setSelectedTurnId(null);
                 }}
                 refreshTrigger={refreshTrigger}
+                lapsByColor={displayOptions.lapsByColor}
               />
             </div>
           </div>
@@ -545,7 +844,7 @@ export default function App() {
         {activeTab === 'config' && (
           <ConfigPanel 
             onSelectTrack={(track) => {
-              setActiveTab('telemetry');
+              setActiveTab('laps');
               setActiveTrack(track);
               setIsEditing(false);
               setTempTrack(null);
@@ -553,7 +852,7 @@ export default function App() {
               setMapFocusKey('track_' + track.id + '_' + Date.now());
             }}
             onEditTrack={(track) => {
-              setActiveTab('telemetry');
+              setActiveTab('laps');
               setActiveTrack(track);
               setIsEditing(true);
               setTempTrack(JSON.parse(JSON.stringify(track)));
@@ -562,6 +861,12 @@ export default function App() {
               processLaps(trackPoints, track);
               setMapFocusKey('edit_' + track.id + '_' + Date.now());
             }}
+            onCreateTrack={() => {
+              enterEditMode();
+              setActiveTab('laps');
+            }}
+            displayOptions={displayOptions}
+            onUpdateDisplayOptions={handleUpdateDisplayOptions}
           />
         )}
       </div>

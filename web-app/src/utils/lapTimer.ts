@@ -4,6 +4,8 @@ import type { TrackPoint } from './telemetryParser';
 
 export interface Lap {
   lapNumber: number;
+  lapType?: 'regular' | 'pre-lap' | 'post-lap';
+  label?: string;
   startTime: Date;
   endTime: Date;
   lapTimeMs: number;
@@ -55,112 +57,180 @@ export function formatSectorTime(ms: number | null): string {
 }
 
 /**
- * Detects completed laps and sector split times using gate intersection math.
+ * Detects completed laps, pre-laps (from start of logging or after gap to S/F),
+ * and post-laps (from last S/F to end of logging or gap beginning).
+ * 
  * @param points Raw GPS telemetry stream
  * @param startFinish Start/Finish gate definition
  * @param sectors Ordered array of split gates dividing sectors
  */
 export function detectLaps(points: TrackPoint[], startFinish: GateDef, sectors: GateDef[] = []): Lap[] {
-  const laps: Lap[] = [];
-  let currentLapPoints: TrackPoint[] = [];
-  let lapCount = 0;
-  let lastCrossTime: Date | null = null;
-
-  // Number of timing sectors = split gates count + 1 (final split to S/F)
-  const totalSectorsCount = sectors.length + 1;
-  let currentSectorTimes: (number | null)[] = new Array(totalSectorsCount).fill(null);
-  let lastSectorCrossTime: Date | null = null;
-  
   if (points.length < 2) return [];
 
-  currentLapPoints.push(points[0]);
+  // Filter valid points with valid date and coordinates
+  const cleanPoints = points.filter(p => p.time instanceof Date && !isNaN(p.time.getTime()) && !isNaN(p.lat) && !isNaN(p.lng));
+  if (cleanPoints.length < 2) return [];
+
+  const laps: Lap[] = [];
+  const totalSectorsCount = sectors.length + 1;
   const MIN_LAP_TIME_MS = 10000; // 10 second false gate trigger filter
 
-  for (let i = 1; i < points.length; i++) {
-    const prev = points[i - 1];
-    const curr = points[i];
-    currentLapPoints.push(curr);
-
+  // Helper to calculate interpolated crossing timestamp
+  const getExactCrossTime = (prev: TrackPoint, curr: TrackPoint, gateLine: Feature<LineString>): Date => {
     const segment = turf.lineString([[prev.lng, prev.lat], [curr.lng, curr.lat]]);
+    const inter = turf.lineIntersect(segment, gateLine);
+    if (inter.features.length > 0) {
+      const ptPrev = turf.point([prev.lng, prev.lat]);
+      const ptCurr = turf.point([curr.lng, curr.lat]);
+      const ptInter = inter.features[0];
+      const dTot = turf.distance(ptPrev, ptCurr);
+      const dInter = turf.distance(ptPrev, ptInter);
+      const ratio = dTot > 0 ? Math.min(Math.max(dInter / dTot, 0), 1) : 0;
+      const timeMs = prev.time.getTime() + ratio * (curr.time.getTime() - prev.time.getTime());
+      return new Date(timeMs);
+    }
+    return curr.time;
+  };
 
-    // Helper to calculate interpolated crossing timestamp
-    const getExactCrossTime = (gateLine: Feature<LineString>): Date => {
-      const inter = turf.lineIntersect(segment, gateLine);
-      if (inter.features.length > 0) {
-        const ptPrev = turf.point([prev.lng, prev.lat]);
-        const ptCurr = turf.point([curr.lng, curr.lat]);
-        const ptInter = inter.features[0];
-        const dTot = turf.distance(ptPrev, ptCurr);
-        const dInter = turf.distance(ptPrev, ptInter);
-        const ratio = dTot > 0 ? Math.min(Math.max(dInter / dTot, 0), 1) : 0;
-        const timeMs = prev.time.getTime() + ratio * (curr.time.getTime() - prev.time.getTime());
-        return new Date(timeMs);
-      }
-      return curr.time;
+  // Helper to build a lap object
+  const createLap = (
+    lapNumber: number,
+    lapType: 'regular' | 'pre-lap' | 'post-lap',
+    label: string,
+    startTime: Date,
+    endTime: Date,
+    lapPoints: TrackPoint[],
+    sectorTimes: (number | null)[]
+  ): Lap => {
+    const speeds = lapPoints.map(p => p.speedKmH);
+    return {
+      lapNumber,
+      lapType,
+      label,
+      startTime,
+      endTime,
+      lapTimeMs: Math.max(0, endTime.getTime() - startTime.getTime()),
+      sectorTimesMs: sectorTimes,
+      maxSpeedKmH: speeds.length > 0 ? Math.max(...speeds) : 0,
+      minSpeedKmH: speeds.length > 0 ? Math.min(...speeds) : 0,
+      avgSpeedKmH: speeds.length > 0 ? speeds.reduce((a, b) => a + b, 0) / speeds.length : 0,
+      points: lapPoints
     };
+  };
 
-    // 1. Check Sector Crossings (if we have started a lap)
-    if (lastCrossTime !== null && sectors.length > 0) {
-      sectors.forEach((sector, idx) => {
-        const intersection = turf.lineIntersect(segment, sector.line);
-        if (intersection.features.length > 0) {
-          const crossTime = getExactCrossTime(sector.line);
-          const refTime = lastSectorCrossTime || lastCrossTime;
-          if (refTime) {
-            const splitDurationMs = crossTime.getTime() - refTime.getTime();
-            if (splitDurationMs > 1000) { // filter noise
-              currentSectorTimes[idx] = splitDurationMs;
-              lastSectorCrossTime = crossTime;
+  // Find all verified Start/Finish crossings across the session
+  interface CrossingInfo {
+    crossTime: Date;
+    pointIndex: number;
+  }
+  const crossings: CrossingInfo[] = [];
+
+  for (let i = 1; i < cleanPoints.length; i++) {
+    const prev = cleanPoints[i - 1];
+    const curr = cleanPoints[i];
+    const segment = turf.lineString([[prev.lng, prev.lat], [curr.lng, curr.lat]]);
+    const sfIntersection = turf.lineIntersect(segment, startFinish.line);
+
+    if (sfIntersection.features.length > 0) {
+      const crossTime = getExactCrossTime(prev, curr, startFinish.line);
+      if (crossings.length === 0) {
+        crossings.push({ crossTime, pointIndex: i });
+      } else {
+        const lastCrossTime = crossings[crossings.length - 1].crossTime;
+        if (crossTime.getTime() - lastCrossTime.getTime() > MIN_LAP_TIME_MS) {
+          crossings.push({ crossTime, pointIndex: i });
+        }
+      }
+    }
+  }
+
+  if (crossings.length === 0) {
+    // No S/F crossing in this session -> treat as a single Pre-Lap
+    laps.push(createLap(
+      0,
+      'pre-lap',
+      'Pre-Lap',
+      cleanPoints[0].time,
+      cleanPoints[cleanPoints.length - 1].time,
+      cleanPoints,
+      new Array(totalSectorsCount).fill(null)
+    ));
+    return laps;
+  }
+
+  // 1. Pre-Lap: from start of logging up to the first S/F crossing
+  const firstCrossing = crossings[0];
+  if (firstCrossing.pointIndex > 1) {
+    const prePoints = cleanPoints.slice(0, firstCrossing.pointIndex + 1);
+    laps.push(createLap(
+      0,
+      'pre-lap',
+      'Pre-Lap',
+      cleanPoints[0].time,
+      firstCrossing.crossTime,
+      prePoints,
+      new Array(totalSectorsCount).fill(null)
+    ));
+  }
+
+  // 2. Regular Laps: between consecutive S/F crossings
+  for (let c = 0; c < crossings.length - 1; c++) {
+    const cStart = crossings[c];
+    const cEnd = crossings[c + 1];
+    const lapNumber = c + 1;
+
+    const lapPoints = cleanPoints.slice(cStart.pointIndex, cEnd.pointIndex + 1);
+    const sectorTimes: (number | null)[] = new Array(totalSectorsCount).fill(null);
+
+    // Detect sector crossings within this lap
+    if (sectors.length > 0) {
+      let lastSecCrossTime = cStart.crossTime;
+      for (let pIdx = 1; pIdx < lapPoints.length; pIdx++) {
+        const pPrev = lapPoints[pIdx - 1];
+        const pCurr = lapPoints[pIdx];
+        const seg = turf.lineString([[pPrev.lng, pPrev.lat], [pCurr.lng, pCurr.lat]]);
+
+        sectors.forEach((sec, secIdx) => {
+          if (sectorTimes[secIdx] !== null) return; // sector already crossed
+          const secInter = turf.lineIntersect(seg, sec.line);
+          if (secInter.features.length > 0) {
+            const sCrossTime = getExactCrossTime(pPrev, pCurr, sec.line);
+            const splitDuration = sCrossTime.getTime() - lastSecCrossTime.getTime();
+            if (splitDuration > 1000) {
+              sectorTimes[secIdx] = splitDuration;
+              lastSecCrossTime = sCrossTime;
             }
           }
-        }
-      });
-    }
-
-    // 2. Check Start/Finish Crossing
-    const sfIntersection = turf.lineIntersect(segment, startFinish.line);
-    if (sfIntersection.features.length > 0) {
-      const crossTime = getExactCrossTime(startFinish.line);
-        
-      if (lastCrossTime === null) {
-        // First gate crossing marks the start of Lap 1
-        lastCrossTime = crossTime;
-        lastSectorCrossTime = crossTime;
-        currentLapPoints = [curr];
-        currentSectorTimes = new Array(totalSectorsCount).fill(null);
-      } else {
-        const lapTimeMs = crossTime.getTime() - lastCrossTime.getTime();
-        
-        if (lapTimeMs > MIN_LAP_TIME_MS) {
-          lapCount++;
-          
-          // Compute final sector time (from last sector gate to S/F line)
-          if (sectors.length > 0) {
-            const refTime = lastSectorCrossTime || lastCrossTime;
-            const finalSectorTime = crossTime.getTime() - refTime.getTime();
-            currentSectorTimes[sectors.length] = finalSectorTime;
-          }
-
-          const speeds = currentLapPoints.map(p => p.speedKmH);
-          laps.push({
-            lapNumber: lapCount,
-            startTime: lastCrossTime,
-            endTime: crossTime,
-            lapTimeMs,
-            sectorTimesMs: [...currentSectorTimes],
-            maxSpeedKmH: Math.max(...speeds),
-            minSpeedKmH: Math.min(...speeds),
-            avgSpeedKmH: speeds.reduce((a, b) => a + b, 0) / speeds.length,
-            points: [...currentLapPoints]
-          });
-          
-          lastCrossTime = crossTime;
-          lastSectorCrossTime = crossTime;
-          currentLapPoints = [curr];
-          currentSectorTimes = new Array(totalSectorsCount).fill(null);
-        }
+        });
       }
+      // Final sector from last crossed sector (or lap start) to lap end
+      sectorTimes[sectors.length] = cEnd.crossTime.getTime() - lastSecCrossTime.getTime();
     }
+
+    laps.push(createLap(
+      lapNumber,
+      'regular',
+      `Lap ${lapNumber}`,
+      cStart.crossTime,
+      cEnd.crossTime,
+      lapPoints,
+      sectorTimes
+    ));
+  }
+
+  // 3. Post-Lap: from final S/F crossing to end of logging
+  const lastCrossing = crossings[crossings.length - 1];
+  if (cleanPoints.length - 1 - lastCrossing.pointIndex > 1) {
+    const postPoints = cleanPoints.slice(lastCrossing.pointIndex);
+    laps.push(createLap(
+      -1,
+      'post-lap',
+      'Post-Lap',
+      lastCrossing.crossTime,
+      cleanPoints[cleanPoints.length - 1].time,
+      postPoints,
+      new Array(totalSectorsCount).fill(null)
+    ));
   }
 
   return laps;
@@ -170,13 +240,14 @@ export function detectLaps(points: TrackPoint[], startFinish: GateDef, sectors: 
  * Calculates theoretical optimal lap time from the best sector splits across all laps.
  */
 export function calculateTheoreticalBest(laps: Lap[], numSectors: number): { optimalLapTimeMs: number; bestSectorsMs: (number | null)[] } | null {
-  if (laps.length === 0 || numSectors === 0) return null;
+  const regularLaps = laps.filter(l => l.lapType !== 'pre-lap' && l.lapType !== 'post-lap' && l.lapNumber > 0);
+  if (regularLaps.length === 0 || numSectors === 0) return null;
 
   const bestSectorsMs: (number | null)[] = new Array(numSectors).fill(null);
 
   for (let s = 0; s < numSectors; s++) {
     let minSector = Infinity;
-    for (const lap of laps) {
+    for (const lap of regularLaps) {
       const time = lap.sectorTimesMs[s];
       if (time !== null && time !== undefined && time > 0 && time < minSector) {
         minSector = time;

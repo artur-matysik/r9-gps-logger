@@ -27,5 +27,18 @@ flowchart LR
 
 ---
 
+## Production Deployment
+
+To deploy the web visualizer and backend API to production (Homelab Docker stack), execute the automated deployment script in PowerShell:
+
+```powershell
+cd web-app
+.\deploy.ps1
+```
+
+For manual Docker Compose instructions and Tailscale Funnel configuration, refer to the [Web App Documentation](web-app/README.md#production-deployment).
+
+---
+
 ## Agent Instructions & Technical Specifications
 For AI coding assistants (Gemini/Antigravity), all behavioral contracts, lessons learned, and system specifications are located in the [**`agents/`**](agents/README.md) directory.

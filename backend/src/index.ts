@@ -295,7 +295,26 @@ app.post('/api/sessions/upload-raw', async (req, res) => {
 });
 
 app.get('/api/sessions', (req, res) => {
-  res.json(readJson('sessions.json', []));
+  let sessions = readJson('sessions.json', []);
+  const { rider_name, track_name, date } = req.query;
+
+  if (rider_name && typeof rider_name === 'string') {
+    sessions = sessions.filter((s: any) => s.rider_name === rider_name);
+  }
+  if (track_name && typeof track_name === 'string') {
+    sessions = sessions.filter((s: any) => s.track_name === track_name);
+  }
+  if (date && typeof date === 'string') {
+    sessions = sessions.filter((s: any) => {
+      if (!s.start_time) return false;
+      const d = new Date(s.start_time);
+      const pad = (n: number) => n.toString().padStart(2, '0');
+      const dStr = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+      return dStr === date;
+    });
+  }
+
+  res.json(sessions);
 });
 
 app.get('/api/sessions/:id', (req, res) => {

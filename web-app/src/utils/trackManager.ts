@@ -1,7 +1,6 @@
 import * as turf from '@turf/turf';
 
 export type TurnDirection = 'left' | 'right';
-export type ApexType = 'early' | 'mid' | 'late';
 
 export interface GateLine {
   centerLngLat: [number, number]; // [lng, lat]
@@ -29,6 +28,7 @@ export interface TrackTurn {
   turnNumber: number;             // 1, 2, 3...
   name: string;                   // e.g. "Turn 1"
   direction: TurnDirection;       // 'left' | 'right'
+  enabled?: boolean;              // Whether turn is active in analysis and navigation (default: true)
   entryGate: GateLine;            // Gate line marking entry to the turn
   exitGate: GateLine;             // Gate line marking exit from the turn
   apex: TrackApex;                // Defined apex location
@@ -44,6 +44,9 @@ export interface ReferencePoint {
 export interface ReferenceLine {
   id: string;
   name: string;                   // e.g. "Ideal Line", "Fastest Lap"
+  bikeName?: string | null;       // Associated bike (e.g. "Yamaha R9"), or null for general/all bikes
+  sessionId?: string;             // Source session ID if created from a session lap
+  lapNumber?: number;             // Source lap number
   lapTimeMs?: number;
   createdAt: string;
   points: ReferencePoint[];       // Ordered coordinates / points along the track
@@ -56,6 +59,7 @@ export interface SavedTrack {
   sectors: TrackSector[];
   turns: TrackTurn[];
   referenceLine?: ReferenceLine | null;
+  referenceLines?: ReferenceLine[]; // Separation by bike
   mapOffset?: { lat: number; lng: number };
 }
 
@@ -77,6 +81,7 @@ export function normalizeTrack(data: any): SavedTrack {
         turnNumber: t.turnNumber ?? idx + 1,
         name: t.name || `Turn ${t.turnNumber ?? idx + 1}`,
         direction: t.direction || 'right',
+        enabled: t.enabled !== false,
         entryGate: t.entryGate ? {
           centerLngLat: t.entryGate.centerLngLat || [0, 0],
           bearing: t.entryGate.bearing || 0,
@@ -101,6 +106,10 @@ export function normalizeTrack(data: any): SavedTrack {
       }))
     : [];
 
+  const referenceLines: ReferenceLine[] = Array.isArray(data.referenceLines)
+    ? data.referenceLines
+    : (data.referenceLine ? [data.referenceLine] : []);
+
   return {
     id: data.id || Date.now().toString(),
     name: data.name || 'Unnamed Track',
@@ -110,8 +119,58 @@ export function normalizeTrack(data: any): SavedTrack {
     },
     sectors,
     turns,
-    referenceLine: data.referenceLine || null,
+    referenceLine: data.referenceLine || (referenceLines.length > 0 ? referenceLines[0] : null),
+    referenceLines,
     mapOffset: data.mapOffset || { lat: 0, lng: 0 }
+  };
+}
+
+export function getEffectiveReferenceLine(track: SavedTrack | null, bikeName?: string | null): ReferenceLine | null {
+  if (!track) return null;
+  const lines = (track.referenceLines && track.referenceLines.length > 0)
+    ? track.referenceLines
+    : (track.referenceLine ? [track.referenceLine] : []);
+  if (lines.length === 0) return null;
+
+  if (bikeName && bikeName.trim()) {
+    const match = lines.find(r => r.bikeName && r.bikeName.toLowerCase() === bikeName.toLowerCase());
+    if (match) return match;
+  }
+
+  // Fallback to unassigned bike or first available
+  const unassigned = lines.find(r => !r.bikeName);
+  return unassigned || lines[0] || null;
+}
+
+export function setTrackReferenceLine(track: SavedTrack, refLine: ReferenceLine): SavedTrack {
+  const existingLines = (track.referenceLines && track.referenceLines.length > 0)
+    ? [...track.referenceLines]
+    : (track.referenceLine ? [{ ...track.referenceLine }] : []);
+
+  const targetBike = (refLine.bikeName || '').trim().toLowerCase();
+  const idx = existingLines.findIndex(r => (r.bikeName || '').trim().toLowerCase() === targetBike);
+  if (idx !== -1) {
+    existingLines[idx] = refLine;
+  } else {
+    existingLines.push(refLine);
+  }
+
+  return {
+    ...track,
+    referenceLine: refLine,
+    referenceLines: existingLines
+  };
+}
+
+export function removeTrackReferenceLine(track: SavedTrack, refLineId: string): SavedTrack {
+  const existingLines = (track.referenceLines && track.referenceLines.length > 0)
+    ? track.referenceLines
+    : (track.referenceLine ? [track.referenceLine] : []);
+  const updatedLines = existingLines.filter(r => r.id !== refLineId);
+  return {
+    ...track,
+    referenceLine: updatedLines[0] || null,
+    referenceLines: updatedLines
   };
 }
 

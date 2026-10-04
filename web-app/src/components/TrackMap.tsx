@@ -2,9 +2,10 @@
 import { useEffect, useState } from 'react';
 import { APIProvider, Map as GoogleMap, useMap } from '@vis.gl/react-google-maps';
 import type { TrackPoint } from '../utils/telemetryParser';
-import type { GateDef } from '../utils/lapTimer';
+import type { GateDef, Lap } from '../utils/lapTimer';
 import { generateGateLine } from '../utils/lapTimer';
 import type { TrackSector, TrackTurn, ReferenceLine } from '../utils/trackManager';
+import { getLapColor } from '../utils/lapColors';
 import * as turf from '@turf/turf';
 
 interface TrackMapProps {
@@ -14,6 +15,8 @@ interface TrackMapProps {
   turns?: TrackTurn[];
   referenceLine?: ReferenceLine | null;
   selectedTurnId?: string | null;
+  selectedSectorNumber?: number | null;
+  activeTab?: string;
   showTrackLayout?: boolean; // Toggle to display turn/sector layout on map
   currentTime: Date | null;
   isEditing?: boolean;
@@ -26,6 +29,14 @@ interface TrackMapProps {
   mapOffset?: { lat: number; lng: number };
   focusKey?: string | number;
   highlightRange?: [number, number] | null;
+  laps?: Lap[];
+  lapsByColor?: boolean;
+  selectedLapNumber?: number | null;
+  lineWidth?: number;
+  refLineWidth?: number;
+  refLineOpacity?: number;
+  refLineStyle?: 'solid' | 'dashed';
+  refLineColor?: string;
   onMapClick: (lat: number, lng: number) => void;
   onCenterDrag?: (lat: number, lng: number) => void;
   onApexDrag?: (turnId: string, lat: number, lng: number) => void;
@@ -39,6 +50,8 @@ const MapOverlays = ({
   turns = [], 
   referenceLine, 
   selectedTurnId,
+  selectedSectorNumber,
+  activeTab,
   showTrackLayout = false,
   currentTime, 
   isEditing, 
@@ -46,6 +59,14 @@ const MapOverlays = ({
   mapOffset, 
   focusKey, 
   highlightRange, 
+  laps = [],
+  lapsByColor = false,
+  selectedLapNumber = null,
+  lineWidth = 4,
+  refLineWidth = 3,
+  refLineOpacity = 0.9,
+  refLineStyle = 'dashed',
+  refLineColor = '#ffffff',
   onCenterDrag,
   onApexDrag,
   onTurnGateDrag
@@ -53,6 +74,7 @@ const MapOverlays = ({
   const map = useMap();
   const [trajectoryLine, setTrajectoryLine] = useState<google.maps.Polyline | null>(null);
   const [highlightLine, setHighlightLine] = useState<google.maps.Polyline | null>(null);
+  const [lapPolylines, setLapPolylines] = useState<google.maps.Polyline[]>([]);
   const [refLinePoly, setRefLinePoly] = useState<google.maps.Polyline | null>(null);
   const [overlays, setOverlays] = useState<(google.maps.Polyline | google.maps.Marker)[]>([]);
   const [marker, setMarker] = useState<google.maps.Marker | null>(null);
@@ -60,39 +82,146 @@ const MapOverlays = ({
   const offsetLat = mapOffset?.lat || 0;
   const offsetLng = mapOffset?.lng || 0;
 
-  // Fit bounds when points or focusKey changes
   useEffect(() => {
     if (!map) return;
+    const handleResize = () => {
+      google.maps.event.trigger(map, 'resize');
+    };
+    window.addEventListener('resize', handleResize);
+    return () => window.removeEventListener('resize', handleResize);
+  }, [map]);
+
+  // Fit bounds when points, focusKey, turn, or sector changes
+  useEffect(() => {
+    if (!map) return;
+
+    const isMobile = typeof window !== 'undefined' && window.innerWidth < 768;
+
+    if (activeTab === 'turns' && selectedTurnId) {
+      const turn = turns.find(t => t.id === selectedTurnId);
+      if (turn && (isEditing || turn.enabled !== false) && turn.entryGate && turn.exitGate) {
+        const bounds = new google.maps.LatLngBounds();
+        const eGeom = generateGateLine(turn.entryGate.centerLngLat, turn.entryGate.bearing, turn.entryGate.widthMeters);
+        eGeom.geometry.coordinates.forEach(c => bounds.extend({ lat: c[1] + offsetLat, lng: c[0] + offsetLng }));
+
+        const xGeom = generateGateLine(turn.exitGate.centerLngLat, turn.exitGate.bearing, turn.exitGate.widthMeters);
+        xGeom.geometry.coordinates.forEach(c => bounds.extend({ lat: c[1] + offsetLat, lng: c[0] + offsetLng }));
+
+        if (turn.apex && turn.apex.centerLngLat) {
+          bounds.extend({ lat: turn.apex.centerLngLat[1] + offsetLat, lng: turn.apex.centerLngLat[0] + offsetLng });
+        }
+
+        const turnPadding = isMobile ? { top: 25, right: 10, bottom: 10, left: 10 } : 20;
+        google.maps.event.trigger(map, 'resize');
+        map.fitBounds(bounds, turnPadding);
+
+        const timer = setTimeout(() => {
+          if (map) {
+            google.maps.event.trigger(map, 'resize');
+            map.fitBounds(bounds, turnPadding);
+            const z = map.getZoom();
+            // Maximize available zoom on the turn so view is close and crisp
+            if (z !== undefined && z < 20) {
+              map.setZoom(Math.min(z + 1, 20));
+            }
+            map.setCenter(bounds.getCenter());
+          }
+        }, 50);
+        return () => clearTimeout(timer);
+      }
+    }
+
+    if (activeTab === 'sectors' && selectedSectorNumber) {
+      const secIdx = selectedSectorNumber - 1;
+      const getGateForSector = (idx: number): { centerLngLat: [number, number]; bearing: number; widthMeters?: number } | null => {
+        if (idx === -1 || idx === sectors.length) {
+          return gateDef ? { centerLngLat: gateDef.line.geometry.coordinates[0] as [number, number], bearing: gateDef.bearing, widthMeters: gateDef.widthMeters || 20 } : null;
+        }
+        const s = sectors[idx];
+        if (!s) return null;
+        const turn = turns.find(t => t.id === s.turnId);
+        if (!turn) return null;
+        return s.boundary === 'entry' ? turn.entryGate : turn.exitGate;
+      };
+
+      const startG = getGateForSector(secIdx - 1);
+      const endG = getGateForSector(secIdx);
+
+      if (startG && endG) {
+        const bounds = new google.maps.LatLngBounds();
+        const sGeom = generateGateLine(startG.centerLngLat, startG.bearing, startG.widthMeters);
+        sGeom.geometry.coordinates.forEach(c => bounds.extend({ lat: c[1] + offsetLat, lng: c[0] + offsetLng }));
+        const eGeom = generateGateLine(endG.centerLngLat, endG.bearing, endG.widthMeters);
+        eGeom.geometry.coordinates.forEach(c => bounds.extend({ lat: c[1] + offsetLat, lng: c[0] + offsetLng }));
+
+        const midPt = turf.midpoint(turf.point(startG.centerLngLat), turf.point(endG.centerLngLat));
+        const maxDist = turf.distance(turf.point(startG.centerLngLat), turf.point(endG.centerLngLat), { units: 'meters' }) * 0.75 + 50;
+
+        points.forEach(p => {
+          const d = turf.distance(midPt, turf.point([p.lng, p.lat]), { units: 'meters' });
+          if (d <= maxDist) {
+            bounds.extend({ lat: p.lat + offsetLat, lng: p.lng + offsetLng });
+          }
+        });
+
+        const sectorPadding = isMobile ? { top: 65, right: 20, bottom: 20, left: 20 } : 60;
+        google.maps.event.trigger(map, 'resize');
+        map.fitBounds(bounds, sectorPadding);
+        const timer = setTimeout(() => {
+          if (map) {
+            google.maps.event.trigger(map, 'resize');
+            map.fitBounds(bounds, sectorPadding);
+          }
+        }, 50);
+        return () => clearTimeout(timer);
+      }
+    }
+
     if (points.length > 0) {
       const bounds = new google.maps.LatLngBounds();
       points.forEach(p => bounds.extend({ lat: p.lat + offsetLat, lng: p.lng + offsetLng }));
-      map.fitBounds(bounds);
+      const lapPadding = isMobile ? { top: 65, right: 20, bottom: 20, left: 20 } : 40;
+      google.maps.event.trigger(map, 'resize');
+      map.fitBounds(bounds, lapPadding);
+      const timer = setTimeout(() => {
+        if (map) {
+          google.maps.event.trigger(map, 'resize');
+          map.fitBounds(bounds, lapPadding);
+        }
+      }, 50);
+      return () => clearTimeout(timer);
     } else if (gateDef) {
       const c = gateDef.line.geometry.coordinates[0];
+      google.maps.event.trigger(map, 'resize');
       map.setCenter({ lat: c[1] + offsetLat, lng: c[0] + offsetLng });
       map.setZoom(16);
     }
-  }, [map, focusKey]);
+  }, [map, focusKey, activeTab, selectedTurnId, selectedSectorNumber, turns, sectors, points]);
 
-  // Draw the main trajectory
+  // Draw the main trajectory (with optional per-lap colorization)
   useEffect(() => {
     if (!map) return;
     if (trajectoryLine) trajectoryLine.setMap(null);
     if (highlightLine) highlightLine.setMap(null);
+    lapPolylines.forEach(p => p.setMap(null));
 
     const path = points.map(p => ({ lat: p.lat + offsetLat, lng: p.lng + offsetLng }));
+    if (path.length === 0) return;
     
+    const selectedLapObj = selectedLapNumber !== null ? laps.find(l => l.lapNumber === selectedLapNumber) : null;
+
     if (highlightRange && highlightRange[0] >= 0 && highlightRange[1] < path.length) {
       // Faded base line
       const baseLine = new google.maps.Polyline({
-        path, geodesic: true, strokeColor: '#a3a3a3', strokeOpacity: 0.3, strokeWeight: 2, map, clickable: false
+        path, geodesic: true, strokeColor: '#a3a3a3', strokeOpacity: 0.3, strokeWeight: Math.max(1, lineWidth - 2), map, clickable: false
       });
       setTrajectoryLine(baseLine);
 
-      // Highlighted section
+      // Highlighted section (uses lap color if lap is isolated, else bright red)
+      const activeColor = (lapsByColor && selectedLapNumber !== null) ? getLapColor(selectedLapNumber, selectedLapObj?.lapType) : '#ef4444';
       const highlightedPath = path.slice(highlightRange[0], highlightRange[1] + 1);
       const hLine = new google.maps.Polyline({
-        path: highlightedPath, geodesic: true, strokeColor: '#ef4444', strokeOpacity: 1.0, strokeWeight: 5, map, clickable: false
+        path: highlightedPath, geodesic: true, strokeColor: activeColor, strokeOpacity: 1.0, strokeWeight: lineWidth, map, clickable: false
       });
       setHighlightLine(hLine);
       
@@ -100,15 +229,49 @@ const MapOverlays = ({
         baseLine.setMap(null);
         hLine.setMap(null);
       };
+    } else if (lapsByColor && selectedLapNumber === null && laps && laps.length > 0) {
+      // MULTI-LAP COLORIZATION: Each lap drawn in its unique distinct color
+      const createdPolylines: google.maps.Polyline[] = [];
+
+      // Faint neutral base line for the entire session trajectory
+      const baseLine = new google.maps.Polyline({
+        path, geodesic: true, strokeColor: '#525252', strokeOpacity: 0.35, strokeWeight: Math.max(1, lineWidth - 2), map, clickable: false
+      });
+      createdPolylines.push(baseLine);
+
+      // Overlay each detected lap with its distinct color
+      laps.forEach(lap => {
+        const lapPath = lap.points.map(p => ({ lat: p.lat + offsetLat, lng: p.lng + offsetLng }));
+        if (lapPath.length > 1) {
+          const poly = new google.maps.Polyline({
+            path: lapPath,
+            geodesic: true,
+            strokeColor: getLapColor(lap.lapNumber, lap.lapType),
+            strokeOpacity: 0.9,
+            strokeWeight: lineWidth,
+            map,
+            clickable: false
+          });
+          createdPolylines.push(poly);
+        }
+      });
+
+      setLapPolylines(createdPolylines);
+
+      return () => {
+        createdPolylines.forEach(p => p.setMap(null));
+      };
     } else {
+      // Single lap view or standard single-color mode
+      const strokeColor = (lapsByColor && selectedLapNumber !== null) ? getLapColor(selectedLapNumber, selectedLapObj?.lapType) : '#ef4444';
       const newLine = new google.maps.Polyline({
-        path, geodesic: true, strokeColor: '#ef4444', strokeOpacity: 0.8, strokeWeight: 4, map, clickable: false
+        path, geodesic: true, strokeColor, strokeOpacity: 0.85, strokeWeight: lineWidth, map, clickable: false
       });
       setTrajectoryLine(newLine);
 
       return () => newLine.setMap(null);
     }
-  }, [map, points, offsetLat, offsetLng, highlightRange]);
+  }, [map, points, offsetLat, offsetLng, highlightRange, lapsByColor, laps, selectedLapNumber, lineWidth]);
 
   // Draw Reference Line (if present)
   useEffect(() => {
@@ -117,25 +280,35 @@ const MapOverlays = ({
 
     if (referenceLine && referenceLine.points && referenceLine.points.length > 1) {
       const refPath = referenceLine.points.map(p => ({ lat: p.lat + offsetLat, lng: p.lng + offsetLng }));
+      const isDashed = refLineStyle === 'dashed';
+      const color = refLineColor || '#ffffff';
+      const opacity = typeof refLineOpacity === 'number' ? refLineOpacity : 0.9;
+      const weight = refLineWidth || 3;
+
       const poly = new google.maps.Polyline({
         path: refPath,
         geodesic: true,
-        strokeColor: '#38bdf8', // Cyan / Sky blue
-        strokeOpacity: 0.9,
-        strokeWeight: 3,
+        strokeColor: isDashed ? 'transparent' : color,
+        strokeOpacity: isDashed ? 0 : opacity,
+        strokeWeight: weight,
         map,
         clickable: false,
-        icons: [{
-          icon: { path: 'M 0,-1 0,1', strokeOpacity: 1, scale: 3 },
+        icons: isDashed ? [{
+          icon: {
+            path: 'M 0,-1 0,1',
+            strokeColor: color,
+            strokeOpacity: opacity,
+            scale: weight
+          },
           offset: '0',
-          repeat: '15px'
-        }]
+          repeat: `${Math.max(12, weight * 4)}px`
+        }] : undefined
       });
       setRefLinePoly(poly);
 
       return () => poly.setMap(null);
     }
-  }, [map, referenceLine, offsetLat, offsetLng]);
+  }, [map, referenceLine, offsetLat, offsetLng, refLineWidth, refLineOpacity, refLineStyle, refLineColor]);
 
   // Draw Start/Finish, Sectors, and Turns
   useEffect(() => {
@@ -240,32 +413,39 @@ const MapOverlays = ({
 
       // 2b. Turns (Entry, Exit, Apex)
       turns.forEach(turn => {
+        if (!isEditing && turn.enabled === false) return;
+        const isTurnDisabled = turn.enabled === false;
         const isTurnSelected = selectedTurnId === turn.id;
         const isTurnEditing = isEditing && editingTarget?.type === 'turn' && editingTarget.turnId === turn.id;
 
-        // Entry Gate (Cyan)
+        const entryColor = isTurnDisabled ? '#64748b' : '#06b6d4';
+        const exitColor = isTurnDisabled ? '#64748b' : '#f97316';
+        const apexColor = isTurnDisabled ? '#475569' : (isTurnSelected ? '#ec4899' : '#a855f7');
+        const offSuffix = isTurnDisabled ? ' (off)' : '';
+
+        // Entry Gate (Cyan or gray if disabled)
         if (turn.entryGate) {
           const isEntryDraggable = isTurnEditing && (!editingTarget.element || editingTarget.element === 'entry');
           drawGate(
             turn.entryGate.centerLngLat,
             turn.entryGate.bearing,
             turn.entryGate.widthMeters,
-            '#06b6d4',
-            `T${turn.turnNumber} In`,
+            entryColor,
+            `T${turn.turnNumber} In${offSuffix}`,
             isEntryDraggable,
             (lat, lng) => onTurnGateDrag && onTurnGateDrag(turn.id, 'entry', lat, lng)
           );
         }
 
-        // Exit Gate (Orange)
+        // Exit Gate (Orange or gray if disabled)
         if (turn.exitGate) {
           const isExitDraggable = isTurnEditing && (!editingTarget.element || editingTarget.element === 'exit');
           drawGate(
             turn.exitGate.centerLngLat,
             turn.exitGate.bearing,
             turn.exitGate.widthMeters,
-            '#f97316',
-            `T${turn.turnNumber} Out`,
+            exitColor,
+            `T${turn.turnNumber} Out${offSuffix}`,
             isExitDraggable,
             (lat, lng) => onTurnGateDrag && onTurnGateDrag(turn.id, 'exit', lat, lng)
           );
@@ -284,9 +464,9 @@ const MapOverlays = ({
             position: apexPos,
             map,
             draggable: isApexDraggable,
-            title: `T${turn.turnNumber} Apex (${turn.name})`,
+            title: `T${turn.turnNumber} Apex (${turn.name})${offSuffix}`,
             label: {
-              text: `T${turn.turnNumber}`,
+              text: `T${turn.turnNumber}${isTurnDisabled ? ' (off)' : ''}`,
               color: '#ffffff',
               fontSize: '11px',
               fontWeight: 'bold'
@@ -294,9 +474,9 @@ const MapOverlays = ({
             icon: {
               path: google.maps.SymbolPath.CIRCLE,
               scale: isTurnSelected ? 15 : 12,
-              fillColor: isTurnSelected ? '#ec4899' : '#a855f7',
-              fillOpacity: 1,
-              strokeColor: '#ffffff',
+              fillColor: apexColor,
+              fillOpacity: isTurnDisabled ? 0.6 : 1,
+              strokeColor: isTurnDisabled ? '#94a3b8' : '#ffffff',
               strokeWeight: isTurnSelected ? 3 : 2,
             },
             zIndex: 600
@@ -357,6 +537,8 @@ export default function TrackMap({
   turns, 
   referenceLine, 
   selectedTurnId,
+  selectedSectorNumber,
+  activeTab,
   showTrackLayout,
   currentTime, 
   isEditing, 
@@ -364,6 +546,14 @@ export default function TrackMap({
   mapOffset, 
   focusKey, 
   highlightRange, 
+  laps,
+  lapsByColor,
+  selectedLapNumber,
+  lineWidth,
+  refLineWidth,
+  refLineOpacity,
+  refLineStyle,
+  refLineColor,
   onMapClick, 
   onCenterDrag,
   onApexDrag,
@@ -395,6 +585,8 @@ export default function TrackMap({
             turns={turns} 
             referenceLine={referenceLine}
             selectedTurnId={selectedTurnId}
+            selectedSectorNumber={selectedSectorNumber}
+            activeTab={activeTab}
             showTrackLayout={showTrackLayout}
             currentTime={currentTime} 
             isEditing={isEditing} 
@@ -402,6 +594,14 @@ export default function TrackMap({
             mapOffset={mapOffset} 
             focusKey={focusKey} 
             highlightRange={highlightRange} 
+            laps={laps}
+            lapsByColor={lapsByColor}
+            selectedLapNumber={selectedLapNumber}
+            lineWidth={lineWidth}
+            refLineWidth={refLineWidth}
+            refLineOpacity={refLineOpacity}
+            refLineStyle={refLineStyle}
+            refLineColor={refLineColor}
             onCenterDrag={onCenterDrag}
             onApexDrag={onApexDrag}
             onTurnGateDrag={onTurnGateDrag}

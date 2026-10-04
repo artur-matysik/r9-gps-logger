@@ -19,8 +19,8 @@ export default function LapStatistics({ laps, selectedLap, onSelectLap }: LapSta
     );
   }
 
-  // Find fastest lap for highlighting
-  const validLaps = laps.filter(l => l.lapTimeMs > 0);
+  // Find fastest lap for highlighting (strictly regular competition laps)
+  const validLaps = laps.filter(l => l.lapTimeMs > 0 && l.lapNumber > 0 && l.lapType !== 'pre-lap' && l.lapType !== 'post-lap');
   const bestLapMs = validLaps.length > 0 
     ? Math.min(...validLaps.map(l => l.lapTimeMs)) 
     : Infinity;
