@@ -245,6 +245,67 @@ export function deleteTrack(id: string) {
   persistTracks(filtered);
 }
 
+export const TRACK_EXPORT_FORMAT = 'r9-track';
+export const TRACK_EXPORT_VERSION = 1;
+
+/**
+ * Downloads the complete track definition (start/finish gate, sectors, turns,
+ * reference lines, map offset) as a versioned JSON file.
+ */
+export function exportTrackToFile(track: SavedTrack): void {
+  const payload = {
+    format: TRACK_EXPORT_FORMAT,
+    version: TRACK_EXPORT_VERSION,
+    exportedAt: new Date().toISOString(),
+    track: normalizeTrack(track)
+  };
+  const slug = track.name.trim().replace(/[^a-z0-9]+/gi, '_').replace(/^_+|_+$/g, '') || 'track';
+  const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `${slug}.track.json`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+}
+
+/**
+ * Parses and validates a track definition file produced by `exportTrackToFile`.
+ * Also accepts a bare SavedTrack JSON object. Throws a descriptive Error on invalid input.
+ */
+export async function parseTrackFile(file: File): Promise<SavedTrack> {
+  let data: any;
+  try {
+    data = JSON.parse(await file.text());
+  } catch {
+    throw new Error('File is not valid JSON.');
+  }
+
+  let raw: any = data;
+  if (data && typeof data === 'object' && 'format' in data) {
+    if (data.format !== TRACK_EXPORT_FORMAT) {
+      throw new Error(`Unsupported file format "${data.format}".`);
+    }
+    if (typeof data.version !== 'number' || data.version > TRACK_EXPORT_VERSION) {
+      throw new Error(`Unsupported track file version ${data.version}. Please update the app.`);
+    }
+    raw = data.track;
+  }
+
+  if (!raw || typeof raw !== 'object') {
+    throw new Error('File does not contain a track definition.');
+  }
+  const center = raw.startFinish?.centerLngLat ?? raw.centerLngLat;
+  const validCenter = Array.isArray(center) && center.length === 2 && center.every((n: unknown) => typeof n === 'number' && isFinite(n));
+  if (!validCenter) {
+    throw new Error('Track definition is missing a valid start/finish gate.');
+  }
+
+  return normalizeTrack(raw);
+}
+
 /**
  * Checks if a given coordinate is within searchRadiusKm of any saved track.
  */

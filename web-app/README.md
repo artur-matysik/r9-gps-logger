@@ -26,6 +26,7 @@ React-based Progressive Web App (PWA) designed to visualize, parse, and analyze 
   - **Multi-Split Sectors:** Add, reposition, and calibrate sequential sector timing gates (S1, S2, ..., SN) linked directly to turn boundaries.
   - **Turns & Cornering Analysis:** Define numbered corners with Entry Gate, Exit Gate, Left/Right direction, and inner curb Apex target pin. Includes the option to enable or disable individual corners in analysis and navigation.
   - **Reference Line Management with Bike Separation:** Store reference lines categorized by motorcycle (`bikeName`), suggest using the all-time fastest lap across all logged sessions, upload reference trajectories (JSON/CSV), designate any session lap as reference, or delete lines individually.
+  - **Track Export & Import:** In Config → Manage Tracks, the download button on each track saves its complete definition (start/finish gate, sectors, turns, reference lines, map offset) as `<Track_Name>.track.json`. **Import Track** loads such a file; if a track with the same ID or name already exists, you can overwrite it or import it as a copy.
 * **Lap & Sector Detection:** Powered by Turf.js geospatial math with sub-millisecond interpolated split times and Theoretical Best Lap calculation.
 * **Turn Cornering Analytics & Coaching:**
   - Entry speed, Midpoint speed, Lowest / Apex speed ($v_{\text{min}}$), and Exit speed per corner.
@@ -86,22 +87,39 @@ React-based Progressive Web App (PWA) designed to visualize, parse, and analyze 
 
 ### 1. Automated Deployment via `deploy.ps1` (Recommended)
 
-From a Windows PowerShell terminal, run the automated deployment script located in `web-app/`:
+Nothing needs to be started manually on the server — the script deploys **both** the frontend (NGINX) and the backend (Node.js) containers.
 
+**One-time prerequisites:**
+1. **Server:** Linux host with Docker + Docker Compose, reachable over SSH (e.g. via Tailscale).
+2. **SSH key login** from your PC to the server (so `ssh`/`scp` don't prompt repeatedly):
+   ```powershell
+   ssh-keygen -t ed25519            # if you don't have a key yet
+   type $env:USERPROFILE\.ssh\id_ed25519.pub | ssh <user>@<host> "cat >> ~/.ssh/authorized_keys"
+   ```
+3. **Deployment target in `web-app/.env`** (gitignored; see `.env.example`):
+   ```env
+   DEPLOY_HOST=<YOUR_SSH_USER>@<YOUR_HOMELAB_IP>
+   DEPLOY_REMOTE_DIR=~/r9-gps-logger
+   DEPLOY_PUBLIC_URL=<YOUR_TAILSCALE_URL>
+   ```
+
+**Deploy:**
 ```powershell
 cd web-app
 .\deploy.ps1
 ```
 
-The script automates the complete production deployment pipeline:
-1. **Frontend Build:** Runs `npm run build` to type-check and generate optimized production assets in `dist/`.
-2. **Artifact Transfer:** Securely transfers `dist/`, `docker-compose.yml`, and `nginx.conf` to the remote server via `scp`.
-3. **Backend Transfer:** Transfers `backend/src/`, `package.json`, and `tsconfig.json` to the server.
-4. **Container Rebuild:** Rebuilds and recreates Docker containers remotely via `ssh`:
-   ```bash
-   chmod -R a+rX ~/r9-gps-logger/web-app/dist && cd ~/r9-gps-logger/web-app && docker compose up -d --build --force-recreate
-   ```
-5. **Live Verification:** Confirms service availability over the secure Tailscale HTTPS funnel.
+**What the script does:**
+1. **Build:** `npm run build` (type-check + production bundle in `dist/`).
+2. **Clean remote sources:** Restores write permissions and deletes the old `backend/src` and `web-app/dist` on the server, so new files are always copied and removed files don't linger.
+3. **Transfer:** `scp` of `dist/`, `docker-compose.yml`, `nginx.conf`, and `backend/src`, `package.json`, `tsconfig.json`.
+4. **Restart:** `docker compose up -d --force-recreate`. The backend container runs `npm install && npm run build && npm start` on startup.
+5. **Health check:** Polls `GET /api/sessions` inside the backend container for up to 120 s. If the backend fails to start, the script prints its logs and exits with an error — it no longer reports success while the API is down.
+
+**Troubleshooting** — "Failed to process the file… backend is running" in the browser means NGINX is up but the backend isn't. Inspect it with:
+```bash
+ssh <user>@<host> "docker ps -a --filter name=r9-gps; docker logs --tail 50 r9-gps-backend"
+```
 
 ### 2. Manual Docker Deployment
 

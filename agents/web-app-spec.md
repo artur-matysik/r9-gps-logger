@@ -29,6 +29,8 @@ Tracks are defined with a comprehensive multi-feature model:
   - **All-Time Fastest Lap Extraction:** The track editor suggests and can automatically extract the fastest lap across all logged historical sessions matching the track/bike, downloading the session points and detecting laps on the fly.
 * **UI Layout Visibility Toggle:** A top header checkbox ("Show Layout", toggleable on `Laps`, `Turns`, and `Sectors` tabs) controls turn gates, apex pins, and sector split overlays, enabling clean satellite view of raw lines when unchecked.
 * **Persistence & Synchronization:** Stored in browser `localStorage` and synchronized automatically with the backend via `/api/tracks` endpoints (`GET` and `PUT`).
+* **Track Export (`exportTrackToFile`):** Per-track download button in Config → Manage Tracks. Produces `<slug>.track.json` with a versioned envelope `{ format: 'r9-track', version: 1, exportedAt, track: SavedTrack }`, where `track` is passed through `normalizeTrack`.
+* **Track Import (`parseTrackFile`):** "Import Track" button in Config → Manage Tracks. Accepts the versioned envelope (rejects foreign `format` or `version > TRACK_EXPORT_VERSION`) or a bare `SavedTrack` object; requires a finite `[lng, lat]` start/finish center, then normalizes. On ID or case-insensitive name collision the user chooses overwrite (keeps existing ID via `editTrack`) or copy (new ID via `saveTrack`, name suffixed `(imported)`). Persists through the standard `localStorage` + `PUT /api/tracks` sync.
 
 ### 3. Lap & Sector Timing Engine (`src/utils/lapTimer.ts`)
 * Uses `turf.lineString` and `turf.lineIntersect` to detect when a vehicle's trajectory segment intersects gate lines.
@@ -104,10 +106,7 @@ Extracts cornering performance metrics for any lap:
 * **Single Lap Auto-Width Rescaling (`TelemetryChart.tsx`):**
   - When selecting an individual lap, the velocity graph immediately rescales to the lap's data bounds (`dataMin` to `dataMax`), expanding the lap's speed curve across 100% of the chart width for granular corner-by-corner analysis.
 * **Production Deployment Pipeline (`web-app/deploy.ps1`):**
-  - Automated PowerShell deployment script:
-    - Builds production frontend bundle (`npm run build`).
-    - Syncs `dist/`, `docker-compose.yml`, and `nginx.conf` via `scp`.
-    - Syncs backend `src/`, `package.json`, and `tsconfig.json`.
-    - Adjusts permissions and restarts Docker Compose services remotely (`docker compose up -d --build --force-recreate`).
-    - Verifies production availability over Tailscale HTTPS tunnel.
+  - Target host/dir/URL read from gitignored `web-app/.env` (`DEPLOY_HOST`, `DEPLOY_REMOTE_DIR`, `DEPLOY_PUBLIC_URL`); placeholders in `.env.example`. Never hardcode the host in the script.
+  - Steps: `npm run build` → remote `chmod -R u+rwX` + `rm -rf` of `backend/src` and `web-app/dist` → `scp` frontend + backend sources → `docker compose up -d --force-recreate` → health-check `GET /api/sessions` via `docker exec r9-gps-backend wget` (120 s timeout, dumps logs and exits 1 on failure).
+  - **Lesson learned:** Remote `backend/src` once had mode `dr-x------`; `scp` silently overwrote existing files but failed to create new ones (`vboWriter.ts`), causing a `tsc` crash-loop while NGINX still served the frontend (uploads returned 502). The pre-copy permission reset + wipe prevents this.
 

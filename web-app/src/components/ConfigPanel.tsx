@@ -1,6 +1,6 @@
-import { useState, useEffect } from 'react';
-import { Edit2, Trash2, MapPin, Check, Plus, Palette, Timer, Sliders, Eye } from 'lucide-react';
-import { getSavedTracks, fetchRemoteTracks, deleteTrack, editTrack } from '../utils/trackManager';
+import { useState, useEffect, useRef } from 'react';
+import { Edit2, Trash2, MapPin, Check, Plus, Palette, Timer, Sliders, Eye, Download, Upload } from 'lucide-react';
+import { getSavedTracks, fetchRemoteTracks, deleteTrack, editTrack, saveTrack, exportTrackToFile, parseTrackFile } from '../utils/trackManager';
 import type { SavedTrack } from '../utils/trackManager';
 import type { DisplayOptions } from '../utils/displayOptions';
 
@@ -128,6 +128,41 @@ export default function ConfigPanel({
     }
   };
 
+  const importInputRef = useRef<HTMLInputElement>(null);
+
+  const handleImportTrack = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = ''; // allow re-importing the same file
+    if (!file) return;
+
+    try {
+      const imported = await parseTrackFile(file);
+      const existing = getSavedTracks().find(
+        t => t.id === imported.id || t.name.trim().toLowerCase() === imported.name.trim().toLowerCase()
+      );
+
+      if (existing) {
+        const overwrite = confirm(
+          `A track named "${existing.name}" already exists.\n\n` +
+          `OK = overwrite the existing track\nCancel = import as a new copy`
+        );
+        if (overwrite) {
+          editTrack({ ...imported, id: existing.id });
+        } else {
+          const { id: _ignored, ...rest } = imported;
+          saveTrack({ ...rest, name: `${imported.name} (imported)` });
+        }
+      } else {
+        editTrack(imported);
+      }
+
+      setTracks(getSavedTracks());
+      alert(`Track "${imported.name}" imported successfully.`);
+    } catch (err) {
+      alert(`Failed to import track: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
+
   return (
     <div className="flex flex-col h-full bg-neutral-950 p-4 md:p-6 max-w-4xl mx-auto w-full">
       <div className="bg-neutral-900 border border-neutral-800 rounded-xl shadow-lg flex flex-col flex-1 overflow-hidden min-h-0">
@@ -165,14 +200,30 @@ export default function ConfigPanel({
         <div className="flex-1 overflow-y-auto p-4 space-y-3">
           {activeTab === 'tracks' && (
             <>
-              {onCreateTrack && (
+              <div className="flex gap-2 mb-2">
+                {onCreateTrack && (
+                  <button 
+                    onClick={onCreateTrack} 
+                    className="flex-1 flex items-center justify-center gap-2 bg-neutral-800 hover:bg-neutral-700 text-emerald-400 p-3 rounded-lg border border-neutral-700 transition-colors font-medium text-xs sm:text-sm"
+                  >
+                    <Plus className="w-4 h-4" /> Create New Track
+                  </button>
+                )}
                 <button 
-                  onClick={onCreateTrack} 
-                  className="w-full flex items-center justify-center gap-2 bg-neutral-800 hover:bg-neutral-700 text-emerald-400 p-3 rounded-lg border border-neutral-700 transition-colors mb-2 font-medium text-xs sm:text-sm"
+                  onClick={() => importInputRef.current?.click()} 
+                  title="Import a track definition (.track.json)"
+                  className="flex-1 flex items-center justify-center gap-2 bg-neutral-800 hover:bg-neutral-700 text-sky-400 p-3 rounded-lg border border-neutral-700 transition-colors font-medium text-xs sm:text-sm"
                 >
-                  <Plus className="w-4 h-4" /> Create New Track
+                  <Upload className="w-4 h-4" /> Import Track
                 </button>
-              )}
+                <input 
+                  ref={importInputRef}
+                  type="file"
+                  accept=".json,application/json"
+                  className="hidden"
+                  onChange={handleImportTrack}
+                />
+              </div>
               {tracks.length === 0 ? (
                 <p className="text-center text-neutral-500 py-8">No saved tracks found.</p>
               ) : (
@@ -217,6 +268,13 @@ export default function ConfigPanel({
                         className="p-2 text-neutral-400 hover:text-emerald-400 hover:bg-emerald-400/10 rounded transition-colors"
                       >
                         <MapPin className="w-4 h-4" />
+                      </button>
+                      <button 
+                        onClick={() => exportTrackToFile(track)}
+                        title="Export Track Definition (JSON)"
+                        className="p-2 text-neutral-400 hover:text-sky-400 hover:bg-sky-400/10 rounded transition-colors"
+                      >
+                        <Download className="w-4 h-4" />
                       </button>
                       <button 
                         onClick={() => handleDeleteTrack(track.id, track.name)}
