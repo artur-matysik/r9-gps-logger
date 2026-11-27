@@ -91,7 +91,7 @@ const MapOverlays = ({
     return () => window.removeEventListener('resize', handleResize);
   }, [map]);
 
-  // Fit bounds when points, focusKey, turn, or sector changes
+  // Fit bounds strictly when focusKey, activeTab, selectedTurnId, selectedSectorNumber, or points change
   useEffect(() => {
     if (!map) return;
 
@@ -178,6 +178,34 @@ const MapOverlays = ({
     }
 
     if (points.length > 0) {
+      // If a track gate is defined far from the loaded session (> 5 km, e.g. editing/creating a different circuit),
+      // center on the track definition rather than snapping back to the unrelated session trajectory.
+      if (gateDef) {
+        const gatePt = turf.point(gateDef.line.geometry.coordinates[0] as [number, number]);
+        const sessionPt = turf.point([points[0].lng, points[0].lat]);
+        const distKm = turf.distance(gatePt, sessionPt, { units: 'kilometers' });
+        if (distKm > 5) {
+          if (turns.length > 0) {
+            const bounds = new google.maps.LatLngBounds();
+            gateDef.line.geometry.coordinates.forEach(c => bounds.extend({ lat: c[1] + offsetLat, lng: c[0] + offsetLng }));
+            turns.forEach(t => {
+              if (t.entryGate?.centerLngLat) bounds.extend({ lat: t.entryGate.centerLngLat[1] + offsetLat, lng: t.entryGate.centerLngLat[0] + offsetLng });
+              if (t.exitGate?.centerLngLat) bounds.extend({ lat: t.exitGate.centerLngLat[1] + offsetLat, lng: t.exitGate.centerLngLat[0] + offsetLng });
+              if (t.apex?.centerLngLat) bounds.extend({ lat: t.apex.centerLngLat[1] + offsetLat, lng: t.apex.centerLngLat[0] + offsetLng });
+            });
+            const trackPadding = isMobile ? { top: 65, right: 20, bottom: 20, left: 20 } : 60;
+            google.maps.event.trigger(map, 'resize');
+            map.fitBounds(bounds, trackPadding);
+          } else {
+            const c = gateDef.line.geometry.coordinates[0];
+            google.maps.event.trigger(map, 'resize');
+            map.setCenter({ lat: c[1] + offsetLat, lng: c[0] + offsetLng });
+            map.setZoom(16);
+          }
+          return;
+        }
+      }
+
       const bounds = new google.maps.LatLngBounds();
       points.forEach(p => bounds.extend({ lat: p.lat + offsetLat, lng: p.lng + offsetLng }));
       const lapPadding = isMobile ? { top: 65, right: 20, bottom: 20, left: 20 } : 40;
@@ -196,7 +224,7 @@ const MapOverlays = ({
       map.setCenter({ lat: c[1] + offsetLat, lng: c[0] + offsetLng });
       map.setZoom(16);
     }
-  }, [map, focusKey, activeTab, selectedTurnId, selectedSectorNumber, turns, sectors, points]);
+  }, [map, focusKey, activeTab, selectedTurnId, selectedSectorNumber, points]);
 
   // Draw the main trajectory (with optional per-lap colorization)
   useEffect(() => {

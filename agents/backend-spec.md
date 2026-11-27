@@ -4,13 +4,13 @@ The backend service is a Node.js/Express API that acts as the persistent telemet
 
 ## Storage Architecture
 * **Directory:** Root `data/` volume (mounted into Docker at `/data` or referenced via `backend/data/`).
-* **Session Metadata:** Stored in `data/sessions.json`.
+* **Session Metadata:** Stored in `data/sessions.json` (each session links to riders and bikes by both persistent ID `rider_id`/`bike_id` and display name `rider_name`/`bike_name`).
 * **Telemetry Artifacts:** Stored in `data/sessions/` subdivided into 3 tiers:
   * `data/sessions/raw/`: Exact original uploaded telemetry files (`.txt`, `.csv`, `.vbo`, `.log`).
   * `data/sessions/vbo/`: Standardized Racelogic VBOX 2.0 files (`.vbo`) generated from raw logs for motorsport software compatibility (Racelogic Circuit Tools).
   * `data/sessions/parsed/`: Pre-parsed lean JSON point arrays (`.json`) served with HTTP gzip compression for instantaneous web-app rendering.
-* **User Config:** Stored in `data/config.json` (riders, bikes).
-* **Track Layouts:** Stored in `data/tracks.json` (start/finish coordinate lines).
+* **User Config:** Stored in `data/config.json` (riders and bikes with unique `id`, `name`, and `isDefault`).
+* **Track Layouts:** Stored in `data/tracks.json` (start/finish coordinate lines, sectors, turns, and bike-separated reference lines linked via `bikeId` and `bikeName`).
 
 ## Telemetry Ingestion Pipeline
 When a log file is uploaded (via multipart `/api/sessions/upload` or streamed `/api/sessions/upload-raw`):
@@ -23,21 +23,22 @@ When a log file is uploaded (via multipart `/api/sessions/upload` or streamed `/
 
 ## API Endpoints Contract
 * `POST /api/sessions/upload`: Multipart upload for frontend drag-and-drop.
-  * Fields: `file`, `rider_name`, `bike_name`, `track_name`, `force`.
-  * Parses points, calculates total distance, rejects duplicates within 10s window (unless `force=true`).
+  * Fields: `file`, `rider_id`, `rider_name`, `bike_id`, `bike_name`, `track_name`, `force`.
+  * Resolves matching rider/bike IDs and display names from `config.json`, parses points, calculates total distance, and rejects duplicates within 10s window (unless `force=true`).
   * Automatically generates standardized VBO and pre-parsed JSON.
 * `POST /api/sessions/upload-raw?filename=<name>`: Raw binary upload for ESP32 and Android Relay.
   * Streams incoming request directly to `data/sessions/raw/` via `fs.createWriteStream`.
+  * Automatically assigns the default rider (`rider_id`, `rider_name`) and default bike (`bike_id`, `bike_name`) from `config.json`.
   * Generates standardized VBO and pre-parsed JSON upon write completion.
   * Returns `200 OK` with JSON metadata on success.
-* `GET /api/sessions`: Returns list of all session metadata objects, with optional query filters (`?rider_name=...`, `?track_name=...`, `?date=...`).
+* `GET /api/sessions`: Returns list of all session metadata objects (reconciling any missing `rider_id`/`bike_id` and latest display names against `config.json`), with optional query filters (`?rider_id=...`, `?rider_name=...`, `?bike_id=...`, `?bike_name=...`, `?track_name=...`, `?date=...`).
 * `GET /api/sessions/:id`: Get metadata for a specific session.
 * `GET /api/sessions/:id/data`: Returns pre-parsed JSON point array (compressed with Express gzip middleware) for instant client rendering.
 * `GET /api/sessions/:id/export?format=vbo|raw`: Download standardized `.vbo` file (default) or original raw log file.
-* `PUT /api/sessions/:id`: Update session metadata (track name, rider, notes).
+* `PUT /api/sessions/:id`: Update session metadata (track name, `rider_id`/`rider_name`, `bike_id`/`bike_name`, notes). Invalidates cached `.vbo` when rider, bike, or track metadata changes so subsequent exports reflect updated headers.
 * `DELETE /api/sessions/:id`: Removes session from `sessions.json` and deletes raw, vbo, and parsed files on disk.
-* `GET /api/config` & `PUT /api/config`: Get and update user equipment profile.
-* `GET /api/tracks` & `PUT /api/tracks`: Get and update pre-defined track definitions.
+* `GET /api/config` & `PUT /api/config`: Get and update user equipment profile (`riders`, `bikes`). `PUT /api/config` reconciles `rider_id` and `bike_id` across all historical sessions in `sessions.json` and reference lines in `tracks.json`, propagating any rider or bike name edits and invalidating affected `.vbo` caches.
+* `GET /api/tracks` & `PUT /api/tracks`: Get and update pre-defined track definitions (reconciling reference line `bikeId` and `bikeName` with `config.json`).
 
 ## Agent Guidelines
 * Maintain CORS headers for local Vite dev server proxying (`localhost:5173` $\rightarrow$ `localhost:3000`).

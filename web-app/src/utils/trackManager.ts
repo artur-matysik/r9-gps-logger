@@ -45,7 +45,8 @@ export interface ReferencePoint {
 export interface ReferenceLine {
   id: string;
   name: string;                   // e.g. "Ideal Line", "Fastest Lap"
-  bikeName?: string | null;       // Associated bike (e.g. "Yamaha R9"), or null for general/all bikes
+  bikeId?: string | null;         // Associated bike ID
+  bikeName?: string | null;       // Associated bike display name (e.g. "Yamaha R9"), or null for general/all bikes
   sessionId?: string;             // Source session ID if created from a session lap
   lapNumber?: number;             // Source lap number
   lapTimeMs?: number;
@@ -126,12 +127,17 @@ export function normalizeTrack(data: any): SavedTrack {
   };
 }
 
-export function getEffectiveReferenceLine(track: SavedTrack | null, bikeName?: string | null): ReferenceLine | null {
+export function getEffectiveReferenceLine(track: SavedTrack | null, bikeName?: string | null, bikeId?: string | null): ReferenceLine | null {
   if (!track) return null;
   const lines = (track.referenceLines && track.referenceLines.length > 0)
     ? track.referenceLines
     : (track.referenceLine ? [track.referenceLine] : []);
   if (lines.length === 0) return null;
+
+  if (bikeId && bikeId.trim()) {
+    const idMatch = lines.find(r => r.bikeId && r.bikeId === bikeId);
+    if (idMatch) return idMatch;
+  }
 
   if (bikeName && bikeName.trim()) {
     const match = lines.find(r => r.bikeName && r.bikeName.toLowerCase() === bikeName.toLowerCase());
@@ -139,7 +145,7 @@ export function getEffectiveReferenceLine(track: SavedTrack | null, bikeName?: s
   }
 
   // Fallback to unassigned bike or first available
-  const unassigned = lines.find(r => !r.bikeName);
+  const unassigned = lines.find(r => !r.bikeId && !r.bikeName);
   return unassigned || lines[0] || null;
 }
 
@@ -148,8 +154,14 @@ export function setTrackReferenceLine(track: SavedTrack, refLine: ReferenceLine)
     ? [...track.referenceLines]
     : (track.referenceLine ? [{ ...track.referenceLine }] : []);
 
-  const targetBike = (refLine.bikeName || '').trim().toLowerCase();
-  const idx = existingLines.findIndex(r => (r.bikeName || '').trim().toLowerCase() === targetBike);
+  const targetBikeId = (refLine.bikeId || '').trim();
+  const targetBikeName = (refLine.bikeName || '').trim().toLowerCase();
+  const idx = existingLines.findIndex(r => {
+    if (targetBikeId && r.bikeId) {
+      return r.bikeId === targetBikeId;
+    }
+    return (r.bikeName || '').trim().toLowerCase() === targetBikeName;
+  });
   if (idx !== -1) {
     existingLines[idx] = refLine;
   } else {

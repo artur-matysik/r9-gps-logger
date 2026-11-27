@@ -3,7 +3,7 @@ import { Upload, Timer, X, AlertTriangle } from 'lucide-react';
 import type { TrackPoint } from './utils/telemetryParser';
 import { detectLaps, generateGateLine } from './utils/lapTimer';
 import type { Lap, GateDef } from './utils/lapTimer';
-import { findNearbyTrack, saveTrack, editTrack, normalizeTrack, getEffectiveReferenceLine } from './utils/trackManager';
+import { findNearbyTrack, saveTrack, editTrack, normalizeTrack, getEffectiveReferenceLine, fetchRemoteTracks } from './utils/trackManager';
 import type { SavedTrack } from './utils/trackManager';
 import { analyzeLapTurns } from './utils/turnAnalyzer';
 import { analyzeLapSectors } from './utils/sectorAnalyzer';
@@ -138,7 +138,7 @@ export default function App() {
     loadDaySessions();
   }, [currentSessionId, allSessionsList, laps, activeTrack, trackPoints]);
 
-  const processLaps = async (points: TrackPoint[], track: SavedTrack | null, overrideSessionId?: string) => {
+  const processLaps = async (points: TrackPoint[], track: SavedTrack | null, overrideSessionId?: string, skipBackendUpdate = false) => {
     if (!track) {
       setLaps([]);
       return;
@@ -168,9 +168,9 @@ export default function App() {
     const detectedLaps = detectLaps(points, sfGate, sectorGates);
     setLaps(detectedLaps);
 
-    // Update backend with new stats if we have a session ID (strictly regular laps)
+    // Update backend with new stats if we have a session ID (strictly regular laps, and not while editing/creating a track draft)
     const targetSessionId = overrideSessionId || currentSessionId;
-    if (targetSessionId) {
+    if (targetSessionId && !isEditing && !skipBackendUpdate) {
       const regularLaps = detectedLaps.filter(
         l => l.lapType !== 'pre-lap' && l.lapType !== 'post-lap' && l.lapNumber > 0 && l.lapTimeMs > 0
       );
@@ -221,15 +221,15 @@ export default function App() {
     if (!file) return;
 
     try {
-      let defaultRider = undefined;
-      let defaultBike = undefined;
+      let defaultRider: { id?: string; name?: string } | undefined = undefined;
+      let defaultBike: { id?: string; name?: string } | undefined = undefined;
       
       try {
         const configRes = await fetch(`${API_BASE}/config`);
         if (configRes.ok) {
            const cfg = await configRes.json();
-           defaultRider = cfg.riders.find((r: any) => r.isDefault)?.name;
-           defaultBike = cfg.bikes.find((b: any) => b.isDefault)?.name;
+           defaultRider = cfg.riders?.find((r: any) => r.isDefault);
+           defaultBike = cfg.bikes?.find((b: any) => b.isDefault);
         } else {
            throw new Error('API not ready');
         }
@@ -237,12 +237,17 @@ export default function App() {
         const local = localStorage.getItem('r9_config');
         if (local) {
           const cfg = JSON.parse(local);
-          defaultRider = cfg.riders?.find((r: any) => r.isDefault)?.name;
-          defaultBike = cfg.bikes?.find((b: any) => b.isDefault)?.name;
+          defaultRider = cfg.riders?.find((r: any) => r.isDefault);
+          defaultBike = cfg.bikes?.find((b: any) => b.isDefault);
         }
       }
       
-      const sessionMeta = await uploadSession(file, { rider_name: defaultRider, bike_name: defaultBike });
+      const sessionMeta = await uploadSession(file, {
+        rider_id: defaultRider?.id,
+        rider_name: defaultRider?.name,
+        bike_id: defaultBike?.id,
+        bike_name: defaultBike?.name,
+      });
       
       setCurrentSessionId(sessionMeta.id);
       
@@ -292,11 +297,11 @@ export default function App() {
   // Immediate incorporation of edited track values into current session
   const handleEditorTrackChange = (updatedTrack: SavedTrack) => {
     setTempTrack(updatedTrack);
-    processLaps(trackPoints, updatedTrack);
+    processLaps(trackPoints, updatedTrack, undefined, true);
   };
 
   const handleMapClick = (lat: number, lng: number) => {
-    if (trackPoints.length === 0 || !isEditing || !tempTrack) return;
+    if (!isEditing || !tempTrack) return;
     
     if (editingTarget.type === 'startFinish') {
       const updated: SavedTrack = {
@@ -377,11 +382,17 @@ export default function App() {
         ...tempTrack,
         name: trackName
       });
-      setActiveTrack(newTrack);
+      // Only overwrite activeTrack and current session stats if the saved track is near the loaded session (or no session is loaded)
+      const isNearSession = trackPoints.length > 0 && findNearbyTrack([trackPoints[0].lng, trackPoints[0].lat], 5)?.id === newTrack.id;
+      if (trackPoints.length === 0 || isNearSession) {
+        setActiveTrack(newTrack);
+        processLaps(trackPoints, newTrack);
+        setMapFocusKey('track_' + newTrack.id + '_' + Date.now());
+      } else if (activeTrack) {
+        processLaps(trackPoints, activeTrack, undefined, true);
+      }
       setIsEditing(false);
       setTempTrack(null);
-      processLaps(trackPoints, newTrack);
-      setMapFocusKey('track_' + newTrack.id + '_' + Date.now());
       alert("Track saved! It will automatically load for future sessions near this location.");
     }
   };
@@ -416,7 +427,7 @@ export default function App() {
     setTempTrack(draft);
     setEditorTab('sf');
     setEditingTarget({ type: 'startFinish' });
-    processLaps(trackPoints, draft);
+    processLaps(trackPoints, draft, undefined, true);
     setMapFocusKey('create_' + draft.id + '_' + Date.now());
   };
 
@@ -505,17 +516,19 @@ export default function App() {
   }, [allSessionsList, currentSessionId]);
 
   const activeBikeName = activeSession?.bike_name || null;
+  const activeBikeId = activeSession?.bike_id || null;
 
   const effectiveRefLine = useMemo(() => {
-    return getEffectiveReferenceLine(displayTrack, activeBikeName);
-  }, [displayTrack, activeBikeName]);
+    return getEffectiveReferenceLine(displayTrack, activeBikeName, activeBikeId);
+  }, [displayTrack, activeBikeName, activeBikeId]);
 
   const enabledTurns = useMemo(() => {
     return (displayTrack?.turns || []).filter(t => t.enabled !== false);
   }, [displayTrack?.turns]);
 
-  // Ensure selected turn stays on a valid enabled turn
+  // Ensure selected turn stays on a valid enabled turn when not actively editing track definitions
   useEffect(() => {
+    if (isEditing) return;
     if (enabledTurns.length > 0) {
       if (!selectedTurnId || !enabledTurns.some(t => t.id === selectedTurnId)) {
         setSelectedTurnId(enabledTurns[0].id);
@@ -523,7 +536,7 @@ export default function App() {
     } else {
       setSelectedTurnId(null);
     }
-  }, [enabledTurns, selectedTurnId]);
+  }, [enabledTurns, selectedTurnId, isEditing]);
 
   // Turn metrics for the selected lap
   const turnMetrics = useMemo(() => {
@@ -664,7 +677,7 @@ export default function App() {
           <div className="flex flex-col flex-1 overflow-y-auto md:overflow-hidden md:flex-row">
             {/* Main Content Area (Map & Chart/Dashboard) */}
             <div className="flex flex-col flex-none md:flex-1 min-w-0 border-r border-neutral-800 relative">
-              {trackPoints.length === 0 && !activeTrack ? (
+              {trackPoints.length === 0 && !displayTrack ? (
                 <div className="absolute inset-0 flex flex-col items-center justify-center text-neutral-500 bg-neutral-950 z-10 min-h-[45vh]">
                   <Timer className="w-16 h-16 mb-4 opacity-20" />
                   <p className="text-lg">No track data loaded.</p>
@@ -718,6 +731,7 @@ export default function App() {
                      laps={laps}
                      allSessions={allSessionsList}
                      activeBikeName={activeBikeName}
+                     activeBikeId={activeBikeId}
                      isUpdating={!!activeTrack && activeTrack.id === tempTrack.id}
                      activeTab={editorTab}
                      onTabChange={setEditorTab}
@@ -852,12 +866,21 @@ export default function App() {
               setTempTrack(JSON.parse(JSON.stringify(track)));
               setEditorTab('sf');
               setEditingTarget({ type: 'startFinish' });
-              processLaps(trackPoints, track);
+              processLaps(trackPoints, track, undefined, true);
               setMapFocusKey('edit_' + track.id + '_' + Date.now());
             }}
             onCreateTrack={() => {
               enterCreateTrackMode();
               setActiveTab('laps');
+            }}
+            onConfigUpdated={() => {
+              setRefreshTrigger(prev => prev + 1);
+              fetchRemoteTracks().then(updatedTracks => {
+                if (activeTrack) {
+                  const refreshed = updatedTracks.find(t => t.id === activeTrack.id);
+                  if (refreshed) setActiveTrack(refreshed);
+                }
+              }).catch(() => {});
             }}
             displayOptions={displayOptions}
             onUpdateDisplayOptions={handleUpdateDisplayOptions}

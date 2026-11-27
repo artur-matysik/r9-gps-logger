@@ -24,8 +24,8 @@ Tracks are defined with a comprehensive multi-feature model:
   - `apex`: Geodetic coordinate (`[lng, lat]`) placed on the inner curb apex, with curb position (`inside_left` | `inside_right`).
 * **Reference Line Architecture (`ReferenceLine` & `referenceLines`):**
   - Optional ordered sequences of reference points (`lat`, `lng`, `speedKmH`) for delta comparisons and corner guidance.
-  - **Bike Separation:** Tracks maintain multiple reference lines separated by motorcycle (`bikeName?: string | null`), ensuring riders on different bikes (e.g. Yamaha R9 vs KTM RC390) compare against bike-specific lines and speeds.
-  - **Effective Reference Line Selection (`getEffectiveReferenceLine`):** Transparently selects the active session's bike reference line, falling back to general/unassigned or the primary line.
+  - **Bike Separation:** Tracks maintain multiple reference lines separated by motorcycle (`bikeId?: string | null`, `bikeName?: string | null`), ensuring riders on different bikes (e.g. Yamaha R9 vs KTM RC390) compare against bike-specific lines and speeds.
+  - **Effective Reference Line Selection (`getEffectiveReferenceLine`):** Transparently selects the active session's bike reference line (matching by `bikeId` first, then `bikeName`), falling back to general/unassigned or the primary line.
   - **All-Time Fastest Lap Extraction:** The track editor suggests and can automatically extract the fastest lap across all logged historical sessions matching the track/bike, downloading the session points and detecting laps on the fly.
 * **UI Layout Visibility Toggle:** A top header checkbox ("Show Layout", toggleable on `Laps`, `Turns`, and `Sectors` tabs) controls turn gates, apex pins, and sector split overlays, enabling clean satellite view of raw lines when unchecked.
 * **Persistence & Synchronization:** Stored in browser `localStorage` and synchronized automatically with the backend via `/api/tracks` endpoints (`GET` and `PUT`).
@@ -59,6 +59,7 @@ Extracts cornering performance metrics for any lap:
 ### 6. Dashboards & Compact Header Layout (`TurnDashboard.tsx`, `SectorDashboard.tsx`, `App.tsx`)
 * **Top Navigation Bar:** Unified navigation spanning `Laps` (full session telemetry map & speed chart), `Turns` (corner analysis dashboard), `Sectors` (timing split matrix), `Statistics`, and `Config`.
 * **Compact Header Controls:** The "Upload Session" action is implemented as a compact icon button positioned directly between the app name and the track name badge, maximizing vertical view space on mobile. The "Edit Track" button is completely removed from the main telemetry views; track creation and map geometry editing are initiated strictly through Config (`ConfigPanel.tsx` -> "Manage Tracks").
+* **ID-Based Rider & Bike Management (`ConfigPanel.tsx`):** Riders and bikes are stored with persistent unique IDs (`id`, `name`, `isDefault`) and linked to sessions (`rider_id`, `bike_id`) and track reference lines (`bikeId`). Users can rename any rider or bike in Config (`Manage Riders` / `Manage Bikes`), which automatically propagates the updated display name across all historical imported track logs, reference lines, filters, and statistics.
 * **Unified Session Layout:** Preserves the split layout (Map + Analytics panel on the left, SessionSidebar on the right) across all telemetry views.
 * **Three-Tier Focus Scoping:**
   - **Entire Day:** Aggregates all sessions and laps recorded on that date, calculating day-wide bests, multi-session corner/sector progressions, and cross-session comparison tables.

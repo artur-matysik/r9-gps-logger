@@ -9,6 +9,7 @@ interface ConfigPanelProps {
   onSelectTrack?: (track: SavedTrack) => void;
   onEditTrack?: (track: SavedTrack) => void;
   onCreateTrack?: () => void;
+  onConfigUpdated?: () => void;
   displayOptions?: DisplayOptions;
   onUpdateDisplayOptions?: (patch: Partial<DisplayOptions>) => void;
   lapsByColor?: boolean;
@@ -23,6 +24,7 @@ export default function ConfigPanel({
   onSelectTrack, 
   onEditTrack, 
   onCreateTrack,
+  onConfigUpdated,
   displayOptions,
   onUpdateDisplayOptions,
   lapsByColor,
@@ -69,6 +71,7 @@ export default function ConfigPanel({
   const saveConfig = async (newRiders: any[], newBikes: any[]) => {
     setRiders(newRiders);
     setBikes(newBikes);
+    localStorage.setItem('r9_config', JSON.stringify({ riders: newRiders, bikes: newBikes }));
     try {
       const res = await fetch(`${API_BASE}/config`, {
         method: 'PUT',
@@ -76,25 +79,40 @@ export default function ConfigPanel({
         body: JSON.stringify({ riders: newRiders, bikes: newBikes })
       });
       if (!res.ok) throw new Error('API not ready');
+      await fetchRemoteTracks().then(setTracks).catch(() => {});
+      onConfigUpdated?.();
     } catch (e) {
-      // Fallback to local storage
-      localStorage.setItem('r9_config', JSON.stringify({ riders: newRiders, bikes: newBikes }));
+      onConfigUpdated?.();
     }
   };
 
   const handleAddRider = () => {
     const name = prompt("Enter new Rider name:");
-    if (name) {
-      const newRider = { id: Date.now().toString(), name, isDefault: riders.length === 0 };
+    if (name && name.trim()) {
+      const newRider = { id: Date.now().toString(), name: name.trim(), isDefault: riders.length === 0 };
       saveConfig([...riders, newRider], bikes);
+    }
+  };
+
+  const handleRenameRider = (rider: { id: string; name: string; isDefault: boolean }) => {
+    const newName = prompt("Enter new name for this rider:", rider.name);
+    if (newName && newName.trim() !== "" && newName.trim() !== rider.name) {
+      saveConfig(riders.map(r => (r.id === rider.id ? { ...r, name: newName.trim() } : r)), bikes);
     }
   };
 
   const handleAddBike = () => {
     const name = prompt("Enter new Bike name:");
-    if (name) {
-      const newBike = { id: Date.now().toString(), name, isDefault: bikes.length === 0 };
+    if (name && name.trim()) {
+      const newBike = { id: Date.now().toString(), name: name.trim(), isDefault: bikes.length === 0 };
       saveConfig(riders, [...bikes, newBike]);
+    }
+  };
+
+  const handleRenameBike = (bike: { id: string; name: string; isDefault: boolean }) => {
+    const newName = prompt("Enter new name for this bike:", bike.name);
+    if (newName && newName.trim() !== "" && newName.trim() !== bike.name) {
+      saveConfig(riders, bikes.map(b => (b.id === bike.id ? { ...b, name: newName.trim() } : b)));
     }
   };
 
@@ -107,10 +125,14 @@ export default function ConfigPanel({
   };
 
   const deleteRider = (id: string) => {
+    const target = riders.find(r => r.id === id);
+    if (target && !confirm(`Are you sure you want to delete rider "${target.name}"?`)) return;
     saveConfig(riders.filter(r => r.id !== id), bikes);
   };
 
   const deleteBike = (id: string) => {
+    const target = bikes.find(b => b.id === id);
+    if (target && !confirm(`Are you sure you want to delete bike "${target.name}"?`)) return;
     saveConfig(riders, bikes.filter(b => b.id !== id));
   };
 
@@ -240,7 +262,7 @@ export default function ConfigPanel({
                     >
                       <h3 className="text-sm font-bold text-white">{track.name}</h3>
                       <p className="text-xs text-neutral-400 mt-1 flex gap-2">
-                        <span>{(track.sectors || []).length} Sectors</span>
+                        <span>{(track.sectors || []).length > 0 ? (track.sectors || []).length + 1 : 1} Sectors</span>
                         <span>•</span>
                         <span>{(track.turns || []).length} Turns</span>
                         {track.referenceLine && (
@@ -306,11 +328,27 @@ export default function ConfigPanel({
                     >
                       <Check className="w-4 h-4" />
                     </button>
-                    <span className="font-medium text-white">{rider.name}</span>
+                    <div>
+                      <span className="font-medium text-white">{rider.name}</span>
+                      <span className="ml-2 text-[10px] font-mono text-neutral-500">ID: {rider.id}</span>
+                    </div>
                   </div>
-                  <button onClick={() => deleteRider(rider.id)} className="p-2 text-neutral-400 hover:text-red-500 transition-colors rounded hover:bg-neutral-700">
-                    <Trash2 className="w-4 h-4" />
-                  </button>
+                  <div className="flex items-center gap-1">
+                    <button 
+                      onClick={() => handleRenameRider(rider)} 
+                      title="Rename Rider (propagates to sessions)"
+                      className="p-2 text-neutral-400 hover:text-white transition-colors rounded hover:bg-neutral-700"
+                    >
+                      <Edit2 className="w-4 h-4" />
+                    </button>
+                    <button 
+                      onClick={() => deleteRider(rider.id)} 
+                      title="Delete Rider"
+                      className="p-2 text-neutral-400 hover:text-red-500 transition-colors rounded hover:bg-neutral-700"
+                    >
+                      <Trash2 className="w-4 h-4" />
+                    </button>
+                  </div>
                 </div>
               ))}
             </>
@@ -331,11 +369,27 @@ export default function ConfigPanel({
                     >
                       <Check className="w-4 h-4" />
                     </button>
-                    <span className="font-medium text-white">{bike.name}</span>
+                    <div>
+                      <span className="font-medium text-white">{bike.name}</span>
+                      <span className="ml-2 text-[10px] font-mono text-neutral-500">ID: {bike.id}</span>
+                    </div>
                   </div>
-                  <button onClick={() => deleteBike(bike.id)} className="p-2 text-neutral-400 hover:text-red-500 transition-colors rounded hover:bg-neutral-700">
-                    <Trash2 className="w-4 h-4" />
-                  </button>
+                  <div className="flex items-center gap-1">
+                    <button 
+                      onClick={() => handleRenameBike(bike)} 
+                      title="Rename Bike (propagates to sessions and reference lines)"
+                      className="p-2 text-neutral-400 hover:text-white transition-colors rounded hover:bg-neutral-700"
+                    >
+                      <Edit2 className="w-4 h-4" />
+                    </button>
+                    <button 
+                      onClick={() => deleteBike(bike.id)} 
+                      title="Delete Bike"
+                      className="p-2 text-neutral-400 hover:text-red-500 transition-colors rounded hover:bg-neutral-700"
+                    >
+                      <Trash2 className="w-4 h-4" />
+                    </button>
+                  </div>
                 </div>
               ))}
             </>

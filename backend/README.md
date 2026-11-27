@@ -13,7 +13,7 @@ Node.js & Express REST API for persistent storage, telemetry standardization, an
 * **Direct Binary Uploads:** High-efficiency raw binary endpoint (`/api/sessions/upload-raw`) tailored for ESP32 and Android Relay streaming.
 * **Automatic VBO & Cache Generation:** Uploaded logs are processed once on the backend, generating both industry-standard VBO files and lean JSON representations.
 * **Duplicate Detection:** Automatic 10-second timestamp comparison to avoid importing duplicate track sessions.
-* **Equipment & Track Profiles:** Persists rider profiles, bike profiles, and start/finish line definitions.
+* **ID-Linked Equipment & Track Profiles:** Persists rider and bike profiles with unique IDs (`rider_id`, `bike_id`, `bikeId`), automatically linking historical sessions and track reference lines and propagating rider/bike name edits across all logs and VBO exports.
 * **Export Endpoint:** Direct downloads of standardized `.vbo` files or original raw logs.
 
 ---

@@ -15,6 +15,7 @@ interface TrackEditorProps {
   laps?: Lap[];
   allSessions?: SessionMeta[];
   activeBikeName?: string | null;
+  activeBikeId?: string | null;
   isUpdating?: boolean;
   activeTab: 'sf' | 'sectors' | 'turns' | 'refLine';
   onTabChange: (tab: 'sf' | 'sectors' | 'turns' | 'refLine') => void;
@@ -41,6 +42,7 @@ export default function TrackEditor({
   selectedLap,
   allSessions = [],
   activeBikeName = null,
+  activeBikeId = null,
   isUpdating,
   activeTab,
   onTabChange,
@@ -116,7 +118,9 @@ export default function TrackEditor({
   // 3. Turn Management
   const handleAddTurn = () => {
     const nextNum = track.turns.length + 1;
-    const baseLngLat = track.startFinish.centerLngLat;
+    const prevTurn = track.turns[track.turns.length - 1];
+    const baseLngLat = prevTurn ? prevTurn.exitGate.centerLngLat : track.startFinish.centerLngLat;
+    const baseBearing = prevTurn ? prevTurn.exitGate.bearing : track.startFinish.bearing;
     const newTurn: TrackTurn = {
       id: `turn_${Date.now()}`,
       turnNumber: nextNum,
@@ -124,17 +128,17 @@ export default function TrackEditor({
       direction: 'right',
       enabled: true,
       entryGate: {
-        centerLngLat: [baseLngLat[0] + 0.0008 * nextNum, baseLngLat[1] + 0.0008 * nextNum],
-        bearing: (track.startFinish.bearing + 45) % 360,
+        centerLngLat: [baseLngLat[0] + 0.0004, baseLngLat[1] + 0.0004],
+        bearing: (baseBearing + 30) % 360,
         widthMeters: 20
       },
       exitGate: {
-        centerLngLat: [baseLngLat[0] + 0.0012 * nextNum, baseLngLat[1] + 0.0012 * nextNum],
-        bearing: (track.startFinish.bearing + 90) % 360,
+        centerLngLat: [baseLngLat[0] + 0.0008, baseLngLat[1] + 0.0008],
+        bearing: (baseBearing + 60) % 360,
         widthMeters: 20
       },
       apex: {
-        centerLngLat: [baseLngLat[0] + 0.0010 * nextNum, baseLngLat[1] + 0.0010 * nextNum],
+        centerLngLat: [baseLngLat[0] + 0.0006, baseLngLat[1] + 0.0006],
         curbPosition: 'inside_right'
       }
     };
@@ -202,6 +206,29 @@ export default function TrackEditor({
     }, null as SessionMeta | null);
   }, [candidateSessions, selectedBike]);
 
+  const bikeNameToIdMap = useMemo(() => {
+    const map = new Map<string, string>();
+    if (activeBikeName && activeBikeId) {
+      map.set(activeBikeName.trim().toLowerCase(), activeBikeId);
+    }
+    (allSessions || []).forEach(s => {
+      if (s.bike_name && s.bike_id) {
+        map.set(s.bike_name.trim().toLowerCase(), s.bike_id);
+      }
+    });
+    allRefLines.forEach(r => {
+      if (r.bikeName && r.bikeId) {
+        map.set(r.bikeName.trim().toLowerCase(), r.bikeId);
+      }
+    });
+    return map;
+  }, [allSessions, allRefLines, activeBikeName, activeBikeId]);
+
+  const resolveBikeId = (bikeName: string | null | undefined): string | null => {
+    if (!bikeName || !bikeName.trim()) return null;
+    return bikeNameToIdMap.get(bikeName.trim().toLowerCase()) || null;
+  };
+
   // Set reference line from a historical session
   const handleSetSessionAsReference = async (sessionMeta: SessionMeta, bikeToAssign?: string | null) => {
     try {
@@ -239,10 +266,12 @@ export default function TrackEditor({
       }));
 
       const assignedBike = bikeToAssign !== undefined ? bikeToAssign : (selectedBike || sessionMeta.bike_name || null);
+      const assignedBikeId = resolveBikeId(assignedBike) || (assignedBike === sessionMeta.bike_name ? (sessionMeta.bike_id || null) : null);
 
       const newRef: ReferenceLine = {
         id: `ref_${Date.now()}`,
         name: `${assignedBike ? assignedBike + ' ' : ''}Fastest Lap (L${bestLap.lapNumber} - ${formatLapTime(bestLap.lapTimeMs)})`,
+        bikeId: assignedBikeId,
         bikeName: assignedBike,
         sessionId: sessionMeta.id,
         lapNumber: bestLap.lapNumber,
@@ -275,10 +304,12 @@ export default function TrackEditor({
     }));
 
     const assignedBike = selectedBike || activeBikeName || null;
+    const assignedBikeId = resolveBikeId(assignedBike);
 
     const refLine: ReferenceLine = {
       id: `ref_${Date.now()}`,
       name: `${assignedBike ? assignedBike + ' ' : ''}Lap ${lapToUse.lapNumber} (${formatLapTime(lapToUse.lapTimeMs)})`,
+      bikeId: assignedBikeId,
       bikeName: assignedBike,
       lapNumber: lapToUse.lapNumber,
       lapTimeMs: lapToUse.lapTimeMs,
@@ -304,9 +335,11 @@ export default function TrackEditor({
       speedKmH: p.speedKmH
     }));
     const assignedBike = selectedBike || activeBikeName || null;
+    const assignedBikeId = resolveBikeId(assignedBike);
     const refLine: ReferenceLine = {
       id: `ref_${Date.now()}`,
       name: `${assignedBike ? assignedBike + ' ' : ''}Session Trajectory`,
+      bikeId: assignedBikeId,
       bikeName: assignedBike,
       createdAt: new Date().toISOString(),
       points: refPoints
@@ -368,9 +401,11 @@ export default function TrackEditor({
         }
 
         const assignedBike = selectedBike || null;
+        const assignedBikeId = resolveBikeId(assignedBike);
         const newRef: ReferenceLine = {
           id: `ref_${Date.now()}`,
           name: `${assignedBike ? assignedBike + ' ' : ''}${file.name.replace(/\.[^/.]+$/, "")}`,
+          bikeId: assignedBikeId,
           bikeName: assignedBike,
           createdAt: new Date().toISOString(),
           points
@@ -423,7 +458,7 @@ export default function TrackEditor({
           }}
           className={`py-1.5 rounded transition-colors text-center ${activeTab === 'sectors' ? 'bg-amber-600 text-white shadow' : 'text-neutral-400 hover:text-white'}`}
         >
-          Sectors ({track.sectors.length})
+          Sectors ({track.sectors.length > 0 ? track.sectors.length + 1 : 1})
         </button>
         <button
           onClick={() => {
@@ -502,117 +537,173 @@ export default function TrackEditor({
         )}
 
         {/* TAB 2: SECTORS */}
-        {activeTab === 'sectors' && (
-          <div className="space-y-3">
-            <button
-              onClick={handleAddSector}
-              className="w-full flex items-center justify-center gap-1.5 bg-amber-600/20 hover:bg-amber-600/30 text-amber-300 border border-amber-600/40 py-2 rounded-lg font-semibold transition-colors"
-            >
-              <Plus className="w-4 h-4" /> Add Split Gate (Sector)
-            </button>
+        {activeTab === 'sectors' && (() => {
+          const getTurnBoundaryLabel = (turnId: string, boundary: 'entry' | 'exit') => {
+            const turn = track.turns.find(t => t.id === turnId);
+            if (!turn) return 'Unassigned Gate';
+            return `T${turn.turnNumber} ${boundary === 'entry' ? 'Entry' : 'Exit'}`;
+          };
 
-            {track.sectors.length === 0 ? (
-              <div className="text-center py-6 text-neutral-500">
-                <p>No split sectors defined.</p>
-                <p className="text-[11px] mt-1">Add splits to track Sector 1, 2, 3 times.</p>
+          const getSectorStartLabel = (idx: number) => {
+            if (idx === 0) return 'Start/Finish Line';
+            const prevSec = track.sectors[idx - 1];
+            return prevSec ? getTurnBoundaryLabel(prevSec.turnId, prevSec.boundary) : 'Start/Finish Line';
+          };
+
+          const activeSectorIdx = track.sectors.findIndex(s => s.id === activeSector?.id);
+
+          return (
+            <div className="space-y-3">
+              <div className="bg-neutral-950/80 border border-neutral-800 rounded-lg p-2.5 text-[11px] text-neutral-400 leading-relaxed">
+                Each sector starts where the previous one ended (Sector 1 starts at <span className="text-emerald-400 font-semibold">Start/Finish</span>) and the final sector automatically ends back at the <span className="text-emerald-400 font-semibold">Finish Line</span>. Simply choose the <span className="text-amber-300 font-semibold">endpoint</span> for each intermediate sector below.
               </div>
-            ) : (
-              <div className="space-y-2">
-                <div className="flex gap-1 overflow-x-auto pb-1">
-                  {track.sectors.map(sec => (
-                    <button
-                      key={sec.id}
-                      onClick={() => {
-                        setSelectedSectorId(sec.id);
-                        onEditingTargetChange({ type: 'sector', sectorId: sec.id });
-                      }}
-                      className={`px-3 py-1 rounded font-medium whitespace-nowrap transition-colors ${selectedSectorId === sec.id ? 'bg-amber-500 text-black font-bold' : 'bg-neutral-800 text-neutral-400 hover:text-white'}`}
-                    >
-                      {sec.name}
-                    </button>
-                  ))}
+
+              <button
+                onClick={handleAddSector}
+                className="w-full flex items-center justify-center gap-1.5 bg-amber-600/20 hover:bg-amber-600/30 text-amber-300 border border-amber-600/40 py-2 rounded-lg font-semibold transition-colors"
+              >
+                <Plus className="w-4 h-4" /> Add Sector Split (Endpoint)
+              </button>
+
+              {track.sectors.length === 0 ? (
+                <div className="text-center py-5 px-3 bg-neutral-950 rounded-lg border border-neutral-800 text-neutral-400 space-y-1">
+                  <p className="font-semibold text-neutral-300">1 Full-Lap Sector (S/F → Finish Line)</p>
+                  <p className="text-[11px] text-neutral-500">
+                    Click &ldquo;Add Sector Split&rdquo; above to define Sector 1&apos;s endpoint (e.g. T4 Entry). To have 3 sectors total, add 2 split endpoints (for Sector 1 and Sector 2) — Sector 3 will automatically run from Sector 2&apos;s end to the Finish Line.
+                  </p>
                 </div>
-
-                {activeSector && (
-                  <div className="bg-neutral-950 p-3 rounded-lg border border-neutral-800 space-y-3 mt-2">
-                    <div className="flex items-center justify-between">
-                      <input
-                        type="text"
-                        value={activeSector.name}
-                        onChange={(e) => handleUpdateSector(activeSector.id, { name: e.target.value })}
-                        className="bg-neutral-800 border border-neutral-700 px-2 py-1 rounded text-white font-medium w-40"
-                      />
-                      <button
-                        onClick={() => handleDeleteSector(activeSector.id)}
-                        className="p-1.5 text-neutral-400 hover:text-red-400 hover:bg-neutral-800 rounded transition-colors"
-                        title="Delete Sector"
-                      >
-                        <Trash2 className="w-4 h-4" />
-                      </button>
+              ) : (
+                <div className="space-y-2.5">
+                  {/* Visual Chain of All Resulting Sectors (S1 .. S_{N+1}) */}
+                  <div className="bg-neutral-950 p-2.5 rounded-lg border border-neutral-800 space-y-1.5">
+                    <div className="text-[10px] font-bold uppercase tracking-wider text-neutral-400 flex items-center justify-between">
+                      <span>Track Sector Layout ({track.sectors.length + 1} Sectors)</span>
+                      <span className="text-amber-400 font-mono">{track.sectors.length} split{track.sectors.length > 1 ? 's' : ''}</span>
                     </div>
+                    <div className="space-y-1">
+                      {track.sectors.map((sec, idx) => {
+                        const isSelected = activeSector?.id === sec.id;
+                        const startLbl = getSectorStartLabel(idx);
+                        const endLbl = getTurnBoundaryLabel(sec.turnId, sec.boundary);
+                        return (
+                          <button
+                            key={sec.id}
+                            type="button"
+                            onClick={() => {
+                              setSelectedSectorId(sec.id);
+                              onEditingTargetChange({ type: 'sector', sectorId: sec.id });
+                            }}
+                            className={`w-full flex items-center justify-between px-2.5 py-1.5 rounded text-left transition-colors border ${
+                              isSelected
+                                ? 'bg-amber-500/20 border-amber-500/60 text-white'
+                                : 'bg-neutral-900/70 border-neutral-800/80 text-neutral-300 hover:bg-neutral-800'
+                            }`}
+                          >
+                            <span className="font-bold text-amber-400 text-[11px]">Sector {idx + 1}</span>
+                            <span className="text-[11px] font-mono truncate ml-2">
+                              <span className="text-neutral-400">{startLbl}</span>
+                              <span className="text-neutral-500 mx-1">→</span>
+                              <span className="text-amber-300 font-semibold">{endLbl}</span>
+                            </span>
+                          </button>
+                        );
+                      })}
 
-                    {/* Sector Divider Placement (Purely marked by gates of defined turns) */}
-                    {track.turns.length === 0 ? (
-                      <p className="text-amber-400/80 text-[11px] bg-amber-950/20 p-2.5 rounded border border-amber-500/20 text-center">
-                        Define turns first to place sector boundaries at corner entry/exit gates.
-                      </p>
-                    ) : (
-                      <div className="bg-neutral-900/90 p-3 rounded-lg border border-neutral-800 space-y-2">
-                        <label className="text-amber-300 font-semibold flex items-center gap-1.5 text-xs">
-                          <Crosshair className="w-3.5 h-3.5 text-amber-400" />
-                          Sector Boundary (Corner Gate)
-                        </label>
-                        <select
-                          value={`${activeSector.turnId}:${activeSector.boundary}`}
-                          onChange={(e) => {
-                            const [turnId, boundary] = e.target.value.split(':') as [string, 'entry' | 'exit'];
-                            const turn = track.turns.find(t => t.id === turnId);
-                            handleUpdateSector(activeSector.id, {
-                              turnId,
-                              boundary,
-                              name: `Sector ${activeSector.order} (T${turn?.turnNumber ?? ''} ${boundary === 'entry' ? 'In' : 'Out'})`
-                            });
-                          }}
-                          className="w-full bg-neutral-800 border border-neutral-700 rounded px-2.5 py-2 text-white text-xs focus:outline-none focus:border-amber-500 cursor-pointer"
-                        >
-                          <option value="" disabled>-- Select Corner Boundary --</option>
-                          {track.turns.map(t => (
-                            <optgroup key={t.id} label={`Turn ${t.turnNumber}: ${t.name}`}>
-                              <option value={`${t.id}:entry`}>Turn {t.turnNumber} Entry ({t.name})</option>
-                              <option value={`${t.id}:exit`}>Turn {t.turnNumber} Exit ({t.name})</option>
-                            </optgroup>
-                          ))}
-                        </select>
-
-                        {(() => {
-                          const linkedTurn = track.turns.find(t => t.id === activeSector.turnId);
-                          if (!linkedTurn) return null;
-                          const linkedGate = activeSector.boundary === 'entry' ? linkedTurn.entryGate : linkedTurn.exitGate;
-                          return (
-                            <div className="text-[11px] text-neutral-400 bg-neutral-950 p-2.5 rounded border border-neutral-800 space-y-1 mt-2">
-                              <div className="flex justify-between">
-                                <span>Linked Corner:</span>
-                                <span className="text-amber-400 font-semibold">T{linkedTurn.turnNumber} ({activeSector.boundary === 'entry' ? 'Entry Gate' : 'Exit Gate'})</span>
-                              </div>
-                              <div className="flex justify-between">
-                                <span>Gate Width:</span>
-                                <span className="font-mono text-neutral-300">{linkedGate?.widthMeters ?? 20}m</span>
-                              </div>
-                              <div className="flex justify-between">
-                                <span>Gate Direction:</span>
-                                <span className="font-mono text-neutral-300">{linkedGate?.bearing ?? 0}°</span>
-                              </div>
-                            </div>
-                          );
-                        })()}
+                      {/* Automatic Final Sector ending at Finish Line */}
+                      <div className="w-full flex items-center justify-between px-2.5 py-1.5 rounded bg-emerald-950/20 border border-emerald-800/40 text-neutral-300">
+                        <span className="font-bold text-emerald-400 text-[11px]">
+                          Sector {track.sectors.length + 1} <span className="text-[9px] font-normal text-emerald-400/80 uppercase">(Auto)</span>
+                        </span>
+                        <span className="text-[11px] font-mono truncate ml-2">
+                          <span className="text-neutral-400">{getSectorStartLabel(track.sectors.length)}</span>
+                          <span className="text-neutral-500 mx-1">→</span>
+                          <span className="text-emerald-400 font-semibold">Finish Line (S/F)</span>
+                        </span>
                       </div>
-                    )}
+                    </div>
                   </div>
-                )}
-              </div>
-            )}
-          </div>
-        )}
+
+                  {/* Editor for Selected Intermediate Sector Endpoint */}
+                  {activeSector && activeSectorIdx !== -1 && (
+                    <div className="bg-neutral-950 p-3 rounded-lg border border-amber-500/30 space-y-2.5">
+                      <div className="flex items-center justify-between">
+                        <div>
+                          <div className="text-xs font-bold text-amber-300">
+                            Edit Sector {activeSectorIdx + 1}
+                          </div>
+                          <div className="text-[10px] text-neutral-400">
+                            Starts at: <span className="text-neutral-200 font-semibold">{getSectorStartLabel(activeSectorIdx)}</span>
+                          </div>
+                        </div>
+                        <button
+                          onClick={() => handleDeleteSector(activeSector.id)}
+                          className="p-1.5 text-neutral-400 hover:text-red-400 hover:bg-neutral-800 rounded transition-colors"
+                          title={`Delete Sector ${activeSectorIdx + 1} split`}
+                        >
+                          <Trash2 className="w-4 h-4" />
+                        </button>
+                      </div>
+
+                      {track.turns.length === 0 ? (
+                        <p className="text-amber-400/80 text-[11px] bg-amber-950/20 p-2.5 rounded border border-amber-500/20 text-center">
+                          Define turns first to select a corner entry/exit gate as this sector&apos;s endpoint.
+                        </p>
+                      ) : (
+                        <div className="bg-neutral-900/90 p-2.5 rounded-lg border border-neutral-800 space-y-2">
+                          <label className="text-amber-300 font-semibold flex items-center gap-1.5 text-xs">
+                            <Crosshair className="w-3.5 h-3.5 text-amber-400" />
+                            Sector {activeSectorIdx + 1} Ends At:
+                          </label>
+                          <select
+                            value={`${activeSector.turnId}:${activeSector.boundary}`}
+                            onChange={(e) => {
+                              const [turnId, boundary] = e.target.value.split(':') as [string, 'entry' | 'exit'];
+                              const turn = track.turns.find(t => t.id === turnId);
+                              handleUpdateSector(activeSector.id, {
+                                turnId,
+                                boundary,
+                                name: `Sector ${activeSectorIdx + 1} (T${turn?.turnNumber ?? ''} ${boundary === 'entry' ? 'In' : 'Out'})`
+                              });
+                            }}
+                            className="w-full bg-neutral-800 border border-neutral-700 rounded px-2.5 py-2 text-white text-xs focus:outline-none focus:border-amber-500 cursor-pointer"
+                          >
+                            <option value="" disabled>-- Select Sector Endpoint --</option>
+                            {track.turns.map(t => (
+                              <optgroup key={t.id} label={`Turn ${t.turnNumber}: ${t.name}`}>
+                                <option value={`${t.id}:entry`}>Turn {t.turnNumber} Entry ({t.name})</option>
+                                <option value={`${t.id}:exit`}>Turn {t.turnNumber} Exit ({t.name})</option>
+                              </optgroup>
+                            ))}
+                          </select>
+
+                          {(() => {
+                            const linkedTurn = track.turns.find(t => t.id === activeSector.turnId);
+                            if (!linkedTurn) return null;
+                            const linkedGate = activeSector.boundary === 'entry' ? linkedTurn.entryGate : linkedTurn.exitGate;
+                            return (
+                              <div className="text-[11px] text-neutral-400 bg-neutral-950 p-2 rounded border border-neutral-800 space-y-1">
+                                <div className="flex justify-between">
+                                  <span>Sector {activeSectorIdx + 1} Range:</span>
+                                  <span className="text-amber-300 font-semibold">
+                                    {getSectorStartLabel(activeSectorIdx)} → T{linkedTurn.turnNumber} {activeSector.boundary === 'entry' ? 'Entry' : 'Exit'}
+                                  </span>
+                                </div>
+                                <div className="flex justify-between">
+                                  <span>Endpoint Gate:</span>
+                                  <span className="font-mono text-neutral-300">{linkedGate?.widthMeters ?? 20}m • {linkedGate?.bearing ?? 0}°</span>
+                                </div>
+                              </div>
+                            );
+                          })()}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          );
+        })()}
 
         {/* TAB 3: TURNS */}
         {activeTab === 'turns' && (

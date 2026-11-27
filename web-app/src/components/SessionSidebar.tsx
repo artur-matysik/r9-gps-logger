@@ -54,19 +54,22 @@ export default function SessionSidebar({
 
   // Edit Modal State
   const [editingSession, setEditingSession] = useState<SessionMeta | null>(null);
-  const [editRider, setEditRider] = useState("");
-  const [editBike, setEditBike] = useState("");
+  const [editRiderId, setEditRiderId] = useState("");
+  const [editRiderName, setEditRiderName] = useState("");
+  const [editBikeId, setEditBikeId] = useState("");
+  const [editBikeName, setEditBikeName] = useState("");
   const [editNotes, setEditNotes] = useState("");
 
   // Fetch initial config and populate track/rider dropdown options
   useEffect(() => {
+    let cfgRiders: string[] = [];
     fetch(`${API_BASE}/config`)
       .then(r => r.json())
       .then(cfg => {
         setConfig(cfg);
         if (cfg?.riders) {
-          const riderNames = cfg.riders.map((r: any) => r.name).filter(Boolean);
-          setAllRidersList(prev => Array.from(new Set([...prev, ...riderNames])).sort());
+          cfgRiders = cfg.riders.map((r: any) => r.name).filter(Boolean);
+          setAllRidersList(prev => Array.from(new Set([...prev, ...cfgRiders])).sort());
         }
       })
       .catch(() => {});
@@ -88,7 +91,7 @@ export default function SessionSidebar({
       const tNames = all.map(s => s.track_name).filter((n): n is string => !!n && n.trim().length > 0);
       const rNames = all.map(s => s.rider_name).filter((n): n is string => !!n && n.trim().length > 0);
       setAllTracksList(prev => Array.from(new Set([...prev, ...tNames])).sort());
-      setAllRidersList(prev => Array.from(new Set([...prev, ...rNames])).sort());
+      setAllRidersList( Array.from(new Set([...cfgRiders, ...rNames])).sort() );
     }).catch(() => {});
   }, [refreshTrigger]);
 
@@ -377,8 +380,17 @@ export default function SessionSidebar({
                               onClick={(e) => {
                                 e.stopPropagation();
                                 setEditingSession(session);
-                                setEditRider(session.rider_name || "");
-                                setEditBike(session.bike_name || "");
+                                const matchedRider = (config?.riders || []).find(
+                                  (r: any) => (session.rider_id && r.id === session.rider_id) || (session.rider_name && r.name.toLowerCase() === session.rider_name.toLowerCase())
+                                );
+                                setEditRiderId(matchedRider?.id || session.rider_id || "");
+                                setEditRiderName(matchedRider?.name || session.rider_name || "");
+
+                                const matchedBike = (config?.bikes || []).find(
+                                  (b: any) => (session.bike_id && b.id === session.bike_id) || (session.bike_name && b.name.toLowerCase() === session.bike_name.toLowerCase())
+                                );
+                                setEditBikeId(matchedBike?.id || session.bike_id || "");
+                                setEditBikeName(matchedBike?.name || session.bike_name || "");
                                 setEditNotes(session.notes || "");
                               }} 
                               className="p-1.5 text-neutral-500 hover:text-white hover:bg-neutral-700/80 rounded transition-colors ml-1 shrink-0"
@@ -497,28 +509,64 @@ export default function SessionSidebar({
               <div>
                 <label className="block text-xs font-medium text-neutral-400 mb-1">Rider</label>
                 <select 
-                  value={editRider} 
-                  onChange={(e) => setEditRider(e.target.value)}
+                  value={editRiderId || editRiderName} 
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    if (!val) {
+                      setEditRiderId("");
+                      setEditRiderName("");
+                      return;
+                    }
+                    const r = (config?.riders || []).find((item: any) => item.id === val || item.name === val);
+                    if (r) {
+                      setEditRiderId(r.id);
+                      setEditRiderName(r.name);
+                    } else {
+                      setEditRiderId("");
+                      setEditRiderName(val);
+                    }
+                  }}
                   className="w-full bg-neutral-800 border border-neutral-700 rounded px-3 py-2 text-white text-sm focus:outline-none focus:border-emerald-500"
                 >
                   <option value="">None</option>
                   {(config?.riders || []).map((r: any) => (
-                    <option key={r.id} value={r.name}>{r.name}</option>
+                    <option key={r.id} value={r.id}>{r.name}</option>
                   ))}
+                  {editRiderName && !(config?.riders || []).some((r: any) => r.id === editRiderId || r.name === editRiderName) && (
+                    <option value={editRiderName}>{editRiderName} (Unlisted)</option>
+                  )}
                 </select>
               </div>
 
               <div>
                 <label className="block text-xs font-medium text-neutral-400 mb-1">Bike</label>
                 <select 
-                  value={editBike} 
-                  onChange={(e) => setEditBike(e.target.value)}
+                  value={editBikeId || editBikeName} 
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    if (!val) {
+                      setEditBikeId("");
+                      setEditBikeName("");
+                      return;
+                    }
+                    const b = (config?.bikes || []).find((item: any) => item.id === val || item.name === val);
+                    if (b) {
+                      setEditBikeId(b.id);
+                      setEditBikeName(b.name);
+                    } else {
+                      setEditBikeId("");
+                      setEditBikeName(val);
+                    }
+                  }}
                   className="w-full bg-neutral-800 border border-neutral-700 rounded px-3 py-2 text-white text-sm focus:outline-none focus:border-emerald-500"
                 >
                   <option value="">None</option>
                   {(config?.bikes || []).map((b: any) => (
-                    <option key={b.id} value={b.name}>{b.name}</option>
+                    <option key={b.id} value={b.id}>{b.name}</option>
                   ))}
+                  {editBikeName && !(config?.bikes || []).some((b: any) => b.id === editBikeId || b.name === editBikeName) && (
+                    <option value={editBikeName}>{editBikeName} (Unlisted)</option>
+                  )}
                 </select>
               </div>
 
@@ -578,8 +626,10 @@ export default function SessionSidebar({
                 <button 
                   onClick={async () => {
                     await updateSession(editingSession.id, { 
-                      rider_name: editRider || null, 
-                      bike_name: editBike || null,
+                      rider_id: editRiderId || null,
+                      rider_name: editRiderName || null, 
+                      bike_id: editBikeId || null,
+                      bike_name: editBikeName || null,
                       notes: editNotes || null
                     });
                     setEditingSession(null);

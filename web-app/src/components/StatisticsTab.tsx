@@ -27,7 +27,8 @@ export default function StatisticsTab() {
       if (!s.start_time) return;
       const date = formatDate(s.start_time);
       const rider = s.rider_name || 'Unknown Rider';
-      const key = `${date}_${rider}`;
+      const riderKey = s.rider_id || rider;
+      const key = `${date}_${riderKey}`;
       
       if (!grouped[key]) {
         grouped[key] = {
@@ -39,6 +40,8 @@ export default function StatisticsTab() {
           totalDistance: 0,
           bestLap: Infinity,
         };
+      } else if (s.rider_name) {
+        grouped[key].rider = s.rider_name;
       }
       
       grouped[key].totalSessions++;
@@ -58,7 +61,8 @@ export default function StatisticsTab() {
       if (!s.track_name) return;
       const track = s.track_name;
       const rider = s.rider_name || 'Unknown Rider';
-      const key = `${track}_${rider}`;
+      const riderKey = s.rider_id || rider;
+      const key = `${track}_${riderKey}`;
       const date = formatDate(s.start_time);
 
       if (!grouped[key]) {
@@ -70,6 +74,8 @@ export default function StatisticsTab() {
           bestLap: Infinity,
           days: new Set<string>()
         };
+      } else if (s.rider_name) {
+        grouped[key].rider = s.rider_name;
       }
       
       grouped[key].totalSessions++;

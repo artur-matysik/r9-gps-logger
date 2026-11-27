@@ -44,7 +44,7 @@ React-based Progressive Web App (PWA) designed to visualize, parse, and analyze 
     - **Transparency / Opacity:** Transparency slider (10% to 100%, default 90%).
   - **Single Lap Full-Width Rescaling:** Selecting any individual lap expands its speed curve across 100% of the chart width with auto-adjusted data bounds.
   - Settings persist in browser `localStorage`.
-* **Historical Sessions & Config:** Manage riders, bikes, display preferences, and track definitions synchronized with the backend.
+* **Historical Sessions & ID-Linked Equipment Config:** Manage riders, bikes, display preferences, and track definitions synchronized with the backend. Riders and bikes each have a persistent unique ID (`rider_id`, `bike_id`), allowing their display names to be edited at any time in Config with automatic propagation to all imported track logs, reference lines, and statistics.
 
 ---
 

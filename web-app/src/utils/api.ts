@@ -4,13 +4,21 @@ import { getCachedSessionPoints, cacheSessionPoints, invalidateSessionCache } fr
 
 export const API_BASE = `${(import.meta.env.BASE_URL || '/').replace(/\/$/, '')}/api`;
 
+export interface ProfileEntity {
+  id: string;
+  name: string;
+  isDefault: boolean;
+}
+
 export interface SessionMeta {
   id: string;
   original_filename: string;
   start_time: string;
   end_time: string;
   track_name: string | null;
+  rider_id?: string | null;
   rider_name: string | null;
+  bike_id?: string | null;
   bike_name: string | null;
   best_lap_time: number | null;
   lap_count: number;
@@ -19,10 +27,15 @@ export interface SessionMeta {
   created_at: string;
 }
 
-export async function uploadSession(file: File, metadata: { rider_name?: string, bike_name?: string, track_name?: string, force?: boolean } = {}): Promise<SessionMeta> {
+export async function uploadSession(
+  file: File,
+  metadata: { rider_id?: string; rider_name?: string; bike_id?: string; bike_name?: string; track_name?: string; force?: boolean } = {}
+): Promise<SessionMeta> {
   const formData = new FormData();
   formData.append('file', file);
+  if (metadata.rider_id) formData.append('rider_id', metadata.rider_id);
   if (metadata.rider_name) formData.append('rider_name', metadata.rider_name);
+  if (metadata.bike_id) formData.append('bike_id', metadata.bike_id);
   if (metadata.bike_name) formData.append('bike_name', metadata.bike_name);
   if (metadata.track_name) formData.append('track_name', metadata.track_name);
   if (metadata.force) formData.append('force', 'true');
@@ -43,9 +56,14 @@ export async function uploadSession(file: File, metadata: { rider_name?: string,
   return res.json();
 }
 
-export async function fetchSessions(filters: { rider_name?: string, track_name?: string, date?: string } = {}): Promise<SessionMeta[]> {
+export async function fetchSessions(
+  filters: { rider_id?: string; rider_name?: string; bike_id?: string; bike_name?: string; track_name?: string; date?: string } = {}
+): Promise<SessionMeta[]> {
   const cleanFilters: any = {};
+  if (filters.rider_id) cleanFilters.rider_id = filters.rider_id;
   if (filters.rider_name) cleanFilters.rider_name = filters.rider_name;
+  if (filters.bike_id) cleanFilters.bike_id = filters.bike_id;
+  if (filters.bike_name) cleanFilters.bike_name = filters.bike_name;
   if (filters.track_name) cleanFilters.track_name = filters.track_name;
   if (filters.date) cleanFilters.date = filters.date;
   
