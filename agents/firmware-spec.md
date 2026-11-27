@@ -59,9 +59,10 @@ Buttons map dynamic software functions to physical pins using `INPUT_PULLUP`. Th
   * If valid, it converts GPS UTC to local time (via `timezone_offset`) and generates `/log_YYYYMMDD_HHMMSS.txt`.
   * When stopping, it calculates total duration and renames the file to append it (e.g., `/log_YYYYMMDD_HHMMSS_D60.txt`).
 * **WIFI / RADIO:**
-  * Cycles Radio Modes sequentially: `RADIO_OFF` $\rightarrow$ `RADIO_AP` $\rightarrow$ `RADIO_BT` $\rightarrow$ `RADIO_AP_BT` $\rightarrow$ `RADIO_OFF`.
+  * Cycles Radio Modes sequentially: `RADIO_OFF` $\rightarrow$ `RADIO_AP` $\rightarrow$ `RADIO_MOCK_ESP_NOW` $\rightarrow$ `RADIO_BT` $\rightarrow$ `RADIO_OFF`.
   * Defaults to Button 2 (GPIO 27).
-  * Bluetooth is OFF by default on boot, ensuring 0% RF interference and 100% clean heap during standalone logging.
+  * Bluetooth and Wi-Fi are OFF by default on boot, ensuring 0% RF interference and 100% clean heap during standalone logging.
+  * In `RADIO_MOCK_ESP_NOW` mode, telemetry packets (`CockpitTelemetryPacket`) are transmitted over ESP-NOW via a dedicated FreeRTOS background task pinned to Core 0 at a deterministic 10Hz (100ms interval) with Wi-Fi modem sleep disabled and channel locked via promiscuous mode.
 * **RATE:** 
   * Instantly cycles the GPS module between 1Hz, 5Hz, and 10Hz via UBX commands. 
   * Updates `config.json` to persist the new default.
@@ -78,8 +79,8 @@ Buttons map dynamic software functions to physical pins using `INPUT_PULLUP`. Th
 * **Blinking Red:** Actively writing a log session to the SD card.
 * **Solid Purple/Pink:** Sync process is active (connected to WiFi Hotspot).
 * **2x Cyan Blinks:** Switched to Wi-Fi AP Mode (`Radio: AP (Web)`).
+* **2x White Blinks:** Switched to ESP-NOW Cockpit Telemetry (`Radio: MOCK SEND`).
 * **2x Blue Blinks:** Switched to Bluetooth Classic (`Radio: BT (Chrono)`).
-* **2x Magenta Blinks:** Switched to AP + BT Mode (`Radio: AP + BT`).
 * **2x Yellow/Orange Blinks:** Radios turned OFF (`Radio: OFF`).
 * **3x Green Blinks:** File upload succeeded.
 * **3x Red Blinks:** File upload failed.
@@ -121,3 +122,39 @@ Uploading large 2MB+ text logs directly from the ESP32 to remote servers over ce
 * **GZIP Compression:** `INDEX_HTML_GZ` in `src/web_ui.h` is served natively with `Content-Encoding: gzip`.
 * **Download Endpoint (`/api/download`):** Streams file chunks natively over LwIP. Bluetooth is kept active to preserve SPP connections without re-initialization panics.
 * **Connection: Close:** All API endpoints inject `Connection: close` header to kill Keep-Alive sockets and prevent browser polling congestion.
+
+---
+
+## 7. Cockpit Receiver & ESP-NOW Telemetry Protocol
+To provide zero-latency live pace feedback in the motorcycle cockpit without physical cables running from the tail unit, the logger implements connectionless **ESP-NOW** broadcast frames.
+
+### Packet Specification (`telemetry_packet.h`)
+```cpp
+#define TELEMETRY_PACKET_MAGIC 0x5239 // "R9"
+
+struct __attribute__((packed)) CockpitTelemetryPacket {
+  uint16_t magic;           // 0x5239
+  uint16_t seq;             // Incrementing sequence counter
+  float delta_speed_kmh;    // Delta speed: <0 = slower than ref, >0 = faster
+  float current_speed_kmh;  // Current speed (km/h)
+  float ref_speed_kmh;      // Reference speed (km/h)
+  uint8_t flags;            // Bit 0: 1 = mock simulation, 0 = real GNSS
+  uint8_t reserved;         // Padding
+};
+```
+
+### Transmission Mechanics (Main Unit)
+* **Wi-Fi Mode:** `WIFI_STA` operating on channel `ESPNOW_WIFI_CHANNEL` (default: 1).
+* **Broadcast Address:** `FF:FF:FF:FF:FF:FF` (0ms association time, zero handshake).
+* **Transmission Interval:** 10Hz (100ms interval).
+* **MOCK Signal Generator:** When `RADIO_MOCK_ESP_NOW` is active, the logger continuously generates a triangle-wave pace delta oscillating between `MOCK_SPEED_DELTA_MIN` (-10.0 km/h) and `MOCK_SPEED_DELTA_MAX` (+5.0 km/h) over `MOCK_SPEED_PERIOD_MS` (6000ms).
+
+### Reception & Visual Display (Receiver Unit - Seeed XIAO ESP32-S3)
+* **Hardware:** Seeed Studio XIAO ESP32-S3 powered by 3.7V LiPo + WS2812 NeoPixel.
+* **Color Mapping Logic:**
+  * $\le -10\text{ km/h}$: Solid RED `(255, 0, 0)` (Too slow).
+  * $-10\text{ km/h} \to 0\text{ km/h}$: Smooth gradient from Red to Warm Orange `(255, 120, 0)`.
+  * $0\text{ km/h}$: Solid Warm Orange (On pace).
+  * $0\text{ km/h} \to +5\text{ km/h}$: Smooth gradient from Orange to Green `(0, 255, 0)`.
+  * $\ge +5\text{ km/h}$: Solid GREEN (Faster than reference).
+* **Power Conservation:** If no frame is received for >3000ms (`PACKET_TIMEOUT_MS`), LEDs shut OFF completely to preserve LiPo battery charge when parked in the pit lane.

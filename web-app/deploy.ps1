@@ -15,7 +15,23 @@ try {
     $PublicUrl  = $cfg['DEPLOY_PUBLIC_URL']
     if (-not $DeployHost) { throw "DEPLOY_HOST is not set in .env (e.g. user@host)." }
 
-    # --- 1. Build frontend ---
+    # --- 1. Determine base path and build frontend ---
+    if ($cfg['VITE_BASE_PATH']) {
+        $env:VITE_BASE_PATH = $cfg['VITE_BASE_PATH']
+    } elseif ($PublicUrl) {
+        try {
+            $uri = [System.Uri]$PublicUrl
+            if ($uri.AbsolutePath -and $uri.AbsolutePath -ne '/') {
+                $base = $uri.AbsolutePath
+                if (-not $base.EndsWith('/')) { $base += '/' }
+                $env:VITE_BASE_PATH = $base
+            }
+        } catch {}
+    }
+    if ($env:VITE_BASE_PATH) {
+        Write-Host "Configured base path: $env:VITE_BASE_PATH" -ForegroundColor Cyan
+    }
+
     Write-Host "Building web app..." -ForegroundColor Green
     npm run build
     if ($LASTEXITCODE -ne 0) { throw "Build failed. Aborting deployment." }
@@ -44,7 +60,7 @@ try {
     $healthy = $false
     for ($i = 0; $i -lt 24; $i++) {
         Start-Sleep -Seconds 5
-        ssh $DeployHost "docker exec r9-gps-backend wget -q -O /dev/null http://localhost:3000/api/sessions" 2>$null
+        ssh $DeployHost "docker exec r9-gps-backend wget -q -O /dev/null http://localhost:3000/api/sessions 2>/dev/null"
         if ($LASTEXITCODE -eq 0) { $healthy = $true; break }
         Write-Host "  ...still starting ($(($i + 1) * 5)s)"
     }

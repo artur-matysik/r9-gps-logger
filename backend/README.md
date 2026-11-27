@@ -21,7 +21,9 @@ Node.js & Express REST API for persistent storage, telemetry standardization, an
 ## Local Development
 
 ### Prerequisites
-* Node.js v20+ and npm.
+* **Node.js v20+ and npm:**
+  * Verify: `node -v` (must report `v20.x.x` or higher) and `npm -v`.
+  * Install (Windows): Run `winget install OpenJS.NodeJS.LTS` in PowerShell or download the installer from [nodejs.org](https://nodejs.org/). Restart your terminal after installation so `node` and `npm` are added to your PATH.
 
 ### Setup & Run
 ```bash

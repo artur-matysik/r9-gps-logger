@@ -1,4 +1,5 @@
 import * as turf from '@turf/turf';
+import { API_BASE } from './api';
 
 export type TurnDirection = 'left' | 'right';
 
@@ -187,7 +188,7 @@ export function getSavedTracks(): SavedTrack[] {
 
 export async function fetchRemoteTracks(): Promise<SavedTrack[]> {
   try {
-    const res = await fetch('/api/tracks');
+    const res = await fetch(`${API_BASE}/tracks`);
     if (res.ok) {
       const data = await res.json();
       if (Array.isArray(data)) {
@@ -205,7 +206,7 @@ export async function fetchRemoteTracks(): Promise<SavedTrack[]> {
 export async function persistTracks(tracks: SavedTrack[]): Promise<void> {
   localStorage.setItem(STORAGE_KEY, JSON.stringify(tracks));
   try {
-    await fetch('/api/tracks', {
+    await fetch(`${API_BASE}/tracks`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(tracks)

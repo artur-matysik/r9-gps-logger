@@ -107,6 +107,7 @@ Extracts cornering performance metrics for any lap:
   - When selecting an individual lap, the velocity graph immediately rescales to the lap's data bounds (`dataMin` to `dataMax`), expanding the lap's speed curve across 100% of the chart width for granular corner-by-corner analysis.
 * **Production Deployment Pipeline (`web-app/deploy.ps1`):**
   - Target host/dir/URL read from gitignored `web-app/.env` (`DEPLOY_HOST`, `DEPLOY_REMOTE_DIR`, `DEPLOY_PUBLIC_URL`); placeholders in `.env.example`. Never hardcode the host in the script.
+  - **Subpath / Subfolder Hosting Support:** If `DEPLOY_PUBLIC_URL` specifies a subfolder (e.g. `https://<node>.ts.net/gps-logger`), `deploy.ps1` automatically parses and sets `VITE_BASE_PATH=/gps-logger/` during `npm run build`. The web app dynamically prefixes all API calls using `API_BASE` (`${import.meta.env.BASE_URL}api`), while `nginx.conf` supports both stripped proxying and direct `/gps-logger/` path mappings.
   - Steps: `npm run build` → remote `chmod -R u+rwX` + `rm -rf` of `backend/src` and `web-app/dist` → `scp` frontend + backend sources → `docker compose up -d --force-recreate` → health-check `GET /api/sessions` via `docker exec r9-gps-backend wget` (120 s timeout, dumps logs and exits 1 on failure).
   - **Lesson learned:** Remote `backend/src` once had mode `dr-x------`; `scp` silently overwrote existing files but failed to create new ones (`vboWriter.ts`), causing a `tsc` crash-loop while NGINX still served the frontend (uploads returned 502). The pre-copy permission reset + wipe prevents this.
 

@@ -16,7 +16,7 @@ import SessionSidebar from './components/SessionSidebar';
 import StatisticsTab from './components/StatisticsTab';
 import TurnDashboard from './components/TurnDashboard';
 import SectorDashboard from './components/SectorDashboard';
-import { uploadSession, fetchSessionData, fetchSessions, updateSession, deleteSession } from './utils/api';
+import { uploadSession, fetchSessionData, fetchSessions, updateSession, deleteSession, API_BASE } from './utils/api';
 import type { SessionMeta } from './utils/api';
 import type { DisplayOptions } from './utils/displayOptions';
 import { loadDisplayOptions, saveDisplayOptions } from './utils/displayOptions';
@@ -225,7 +225,7 @@ export default function App() {
       let defaultBike = undefined;
       
       try {
-        const configRes = await fetch('/api/config');
+        const configRes = await fetch(`${API_BASE}/config`);
         if (configRes.ok) {
            const cfg = await configRes.json();
            defaultRider = cfg.riders.find((r: any) => r.isDefault)?.name;
@@ -396,34 +396,28 @@ export default function App() {
     }
   };
 
-  const enterEditMode = () => {
+  const enterCreateTrackMode = () => {
     setIsEditing(true);
-    if (activeTrack) {
-      setTempTrack(JSON.parse(JSON.stringify(activeTrack)));
-      setEditorTab('sf');
-      setEditingTarget({ type: 'startFinish' });
-      processLaps(trackPoints, activeTrack);
-    } else {
-      const midPoint = trackPoints.length > 0 
-        ? trackPoints[Math.floor(trackPoints.length / 2)] 
-        : { lng: 0, lat: 0 };
+    const midPoint = trackPoints.length > 0 
+      ? trackPoints[Math.floor(trackPoints.length / 2)] 
+      : { lng: 0, lat: 0 };
 
-      const draft: SavedTrack = normalizeTrack({
-        name: 'New Track',
-        startFinish: {
-          centerLngLat: [midPoint.lng, midPoint.lat],
-          bearing: 0,
-          widthMeters: 15
-        },
-        sectors: [],
-        turns: []
-      });
+    const draft: SavedTrack = normalizeTrack({
+      name: 'New Track',
+      startFinish: {
+        centerLngLat: [midPoint.lng, midPoint.lat],
+        bearing: 0,
+        widthMeters: 20
+      },
+      sectors: [],
+      turns: []
+    });
 
-      setTempTrack(draft);
-      setEditorTab('sf');
-      setEditingTarget({ type: 'startFinish' });
-      processLaps(trackPoints, draft);
-    }
+    setTempTrack(draft);
+    setEditorTab('sf');
+    setEditingTarget({ type: 'startFinish' });
+    processLaps(trackPoints, draft);
+    setMapFocusKey('create_' + draft.id + '_' + Date.now());
   };
 
   const displayTrack = isEditing ? tempTrack : activeTrack;
@@ -724,7 +718,7 @@ export default function App() {
                      laps={laps}
                      allSessions={allSessionsList}
                      activeBikeName={activeBikeName}
-                     isUpdating={!!activeTrack}
+                     isUpdating={!!activeTrack && activeTrack.id === tempTrack.id}
                      activeTab={editorTab}
                      onTabChange={setEditorTab}
                      editingTarget={editingTarget}
@@ -862,7 +856,7 @@ export default function App() {
               setMapFocusKey('edit_' + track.id + '_' + Date.now());
             }}
             onCreateTrack={() => {
-              enterEditMode();
+              enterCreateTrackMode();
               setActiveTab('laps');
             }}
             displayOptions={displayOptions}

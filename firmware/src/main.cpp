@@ -12,8 +12,11 @@
 #include <Adafruit_NeoPixel.h>
 #include <ArduinoJson.h>
 #include <WiFiClientSecure.h>
+#include <esp_now.h>
+#include <esp_wifi.h>
 
 #include "config.h"
+#include "telemetry_packet.h"
 #include "web_ui.h"
 #include "splash_image.h"
 
@@ -40,8 +43,8 @@ SFE_UBLOX_GNSS myGNSS;
 enum RadioMode {
   RADIO_OFF = 0,
   RADIO_AP = 1,
-  RADIO_BT = 2,
-  RADIO_AP_BT = 3
+  RADIO_MOCK_ESP_NOW = 2,
+  RADIO_BT = 3
 };
 
 // Forward Declarations
@@ -50,6 +53,7 @@ void pumpGps();
 void setRadioMode(RadioMode mode);
 void cycleRadioMode();
 void syncAllLogs(bool isWarmReboot = false);
+void sendMockTelemetry();
 
 WebServer server(80);
 Adafruit_NeoPixel pixels(NUMPIXELS, NEOPIXEL_PIN, NEO_GRB + NEO_KHZ800);
@@ -169,6 +173,8 @@ RadioMode currentRadioMode = RADIO_OFF;
 bool isApActive = false;
 bool isBtActive = false;
 bool btEverStarted = false;
+bool isEspNowActive = false;
+float currentMockDelta = 0.0f;
 String radioStatusStr = "Radio: OFF";
 
 unsigned long lastDebugTime = 0;
@@ -205,6 +211,11 @@ bool blinkState = false;
 // Helper: Set NeoPixel Color
 // ---------------------------------------------------------
 void setNeoPixel(uint8_t r, uint8_t g, uint8_t b) {
+  // If free heap is critically low (< 35KB, e.g. during simultaneous AP+BT coexistence),
+  // the ESP32 RMT driver fails to allocate interrupt queues and will panic/abort.
+  if (ESP.getFreeHeap() < 35000) {
+    return;
+  }
   pixels.setPixelColor(0, pixels.Color(r, g, b));
   pixels.show();
 }
@@ -326,8 +337,13 @@ bool uploadSingleFile(String filename) {
   double pureSpeedKBps = sendSec > 0 ? (bytesSent / 1024.0) / sendSec : 0.0;
   double totalSpeedKBps = (totalDurationMs > 0) ? (bytesSent / 1024.0) / (totalDurationMs / 1000.0) : 0.0;
 
-  Serial.printf("HTTP Status: %s | Wi-Fi Send: %lu ms (%.1f KB/s) | Phone ACK: %lu ms | End-to-End: %.1f KB/s\n",
-                statusLine.c_str(), durationSendMs, pureSpeedKBps, waitDurationMs, totalSpeedKBps);
+  int pureInt = (int)pureSpeedKBps;
+  int pureDec = (int)(fabs(pureSpeedKBps - (double)pureInt) * 10.0);
+  int totInt = (int)totalSpeedKBps;
+  int totDec = (int)(fabs(totalSpeedKBps - (double)totInt) * 10.0);
+
+  Serial.printf("HTTP Status: %s | Wi-Fi Send: %lu ms (%d.%d KB/s) | Phone ACK: %lu ms | End-to-End: %d.%d KB/s\n",
+                statusLine.c_str(), durationSendMs, pureInt, pureDec, waitDurationMs, totInt, totDec);
 
   bool success = (statusLine.indexOf("200") != -1 || statusLine.indexOf("201") != -1);
   if (success) {
@@ -340,15 +356,41 @@ bool uploadSingleFile(String filename) {
   return success;
 }
 
+const char* getResetReasonStr(esp_reset_reason_t r) {
+  switch(r) {
+    case ESP_RST_POWERON: return "POWERON (Power-on event)";
+    case ESP_RST_EXT: return "EXT (External pin reset)";
+    case ESP_RST_SW: return "SW (Software restart via esp_restart)";
+    case ESP_RST_PANIC: return "PANIC (Software exception / crash)";
+    case ESP_RST_INT_WDT: return "INT_WDT (Interrupt watchdog)";
+    case ESP_RST_TASK_WDT: return "TASK_WDT (Task watchdog)";
+    case ESP_RST_WDT: return "WDT (Other watchdog)";
+    case ESP_RST_DEEPSLEEP: return "DEEPSLEEP";
+    case ESP_RST_BROWNOUT: return "BROWNOUT (Voltage drop / Brownout reset)";
+    case ESP_RST_SDIO: return "SDIO";
+    default: return "UNKNOWN";
+  }
+}
+
 void setRadioMode(RadioMode mode) {
+  Serial.printf("[RADIO] setRadioMode transition: %d -> %d\n", (int)currentRadioMode, (int)mode);
   currentRadioMode = mode;
-  bool wantAp = (mode == RADIO_AP || mode == RADIO_AP_BT);
-  bool wantBt = (mode == RADIO_BT || mode == RADIO_AP_BT);
+  bool wantAp = (mode == RADIO_AP);
+  bool wantBt = (mode == RADIO_BT);
+  bool wantEspNow = (mode == RADIO_MOCK_ESP_NOW);
+
+  // Manage ESP-NOW deinit if transitioning away from MOCK mode
+  if (!wantEspNow && isEspNowActive) {
+    Serial.println(F("De-initializing ESP-NOW radio..."));
+    esp_now_deinit();
+    WiFi.mode(WIFI_OFF);
+    isEspNowActive = false;
+  }
 
   // Manage AP state
   if (wantAp && !isApActive) {
     Serial.println(F("Turning Wi-Fi AP ON..."));
-    WiFi.mode(wantBt ? WIFI_AP_STA : WIFI_AP);
+    WiFi.mode(WIFI_AP);
     WiFi.softAP("R9-GPS-Logger");
     server.begin();
     isApActive = true;
@@ -386,6 +428,36 @@ void setRadioMode(RadioMode mode) {
     }
   }
 
+  // Manage ESP-NOW initialization if entering MOCK mode
+  if (wantEspNow && !isEspNowActive) {
+    Serial.println(F("Initializing ESP-NOW Mock transmission..."));
+    WiFi.mode(WIFI_STA);
+    if (!btEverStarted) {
+      WiFi.setSleep(false); // Disable modem sleep if Bluetooth controller is not loaded
+    }
+    WiFi.disconnect();
+    delay(20);
+    esp_wifi_set_promiscuous(true);
+    esp_wifi_set_channel(ESPNOW_WIFI_CHANNEL, WIFI_SECOND_CHAN_NONE);
+    esp_wifi_set_promiscuous(false);
+    if (esp_now_init() == ESP_OK) {
+      esp_now_peer_info_t peerInfo = {};
+      memset(&peerInfo, 0, sizeof(peerInfo));
+      memset(peerInfo.peer_addr, 0xFF, 6);
+      peerInfo.channel = ESPNOW_WIFI_CHANNEL;
+      peerInfo.ifidx = WIFI_IF_STA;
+      peerInfo.encrypt = false;
+      esp_now_add_peer(&peerInfo);
+      isEspNowActive = true;
+      Serial.println(F("ESP-NOW broadcast peer registered successfully."));
+    } else {
+      Serial.println(F("ESP-NOW initialization failed!"));
+    }
+  }
+
+  Serial.printf("[RADIO] Mode %d active | Free heap: %u, Max block: %u\n",
+                (int)currentRadioMode, ESP.getFreeHeap(), ESP.getMaxAllocHeap());
+
   // Update Status String and Visual Feedback
   switch (currentRadioMode) {
     case RADIO_OFF:
@@ -398,15 +470,15 @@ void setRadioMode(RadioMode mode) {
       Serial.println(F("Radio Mode: AP (Web UI active at 192.168.4.1)"));
       for (int i = 0; i < 2; i++) { setNeoPixel(0, 255, 255); delay(80); setNeoPixel(0, 0, 0); delay(80); }
       break;
+    case RADIO_MOCK_ESP_NOW:
+      radioStatusStr = "Radio: MOCK SEND";
+      Serial.println(F("Radio Mode: MOCK ESP-NOW (Transmitting speed delta to cockpit display)"));
+      for (int i = 0; i < 2; i++) { setNeoPixel(255, 255, 255); delay(80); setNeoPixel(0, 0, 0); delay(80); }
+      break;
     case RADIO_BT:
       radioStatusStr = "Radio: BT (Chrono)";
       Serial.println(F("Radio Mode: BT (RaceChrono SPP active)"));
       for (int i = 0; i < 2; i++) { setNeoPixel(0, 0, 255); delay(80); setNeoPixel(0, 0, 0); delay(80); }
-      break;
-    case RADIO_AP_BT:
-      radioStatusStr = "Radio: AP + BT";
-      Serial.println(F("Radio Mode: AP + BT (Both active)"));
-      for (int i = 0; i < 2; i++) { setNeoPixel(255, 0, 255); delay(80); setNeoPixel(0, 0, 0); delay(80); }
       break;
   }
 }
@@ -414,6 +486,45 @@ void setRadioMode(RadioMode mode) {
 void cycleRadioMode() {
   RadioMode nextMode = (RadioMode)((currentRadioMode + 1) % 4);
   setRadioMode(nextMode);
+}
+
+void sendMockTelemetry() {
+  static uint16_t seqNum = 0;
+  unsigned long now = millis();
+  unsigned long cycleTime = now % MOCK_SPEED_PERIOD_MS;
+  float phase = (float)cycleTime / (float)MOCK_SPEED_PERIOD_MS;
+
+  // Triangle wave modulation from MOCK_SPEED_DELTA_MIN to MOCK_SPEED_DELTA_MAX and back
+  if (phase < 0.5f) {
+    float norm = phase / 0.5f;
+    currentMockDelta = MOCK_SPEED_DELTA_MIN + norm * (MOCK_SPEED_DELTA_MAX - MOCK_SPEED_DELTA_MIN);
+  } else {
+    float norm = (phase - 0.5f) / 0.5f;
+    currentMockDelta = MOCK_SPEED_DELTA_MAX - norm * (MOCK_SPEED_DELTA_MAX - MOCK_SPEED_DELTA_MIN);
+  }
+
+  CockpitTelemetryPacket pkt;
+  pkt.magic = TELEMETRY_PACKET_MAGIC;
+  pkt.seq = seqNum++;
+  pkt.delta_speed_kmh = currentMockDelta;
+  pkt.current_speed_kmh = 100.0f + currentMockDelta;
+  pkt.ref_speed_kmh = 100.0f;
+  pkt.flags = 0x01; // Bit 0: Mock telemetry frame
+  pkt.reserved = 0;
+
+  uint8_t broadcastAddr[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+  esp_now_send(broadcastAddr, (uint8_t*)&pkt, sizeof(pkt));
+}
+
+void mockTelemetryTask(void *pvParameters) {
+  TickType_t xLastWakeTime = xTaskGetTickCount();
+  const TickType_t xFrequency = pdMS_TO_TICKS(MOCK_SEND_INTERVAL_MS);
+  while (true) {
+    if (currentRadioMode == RADIO_MOCK_ESP_NOW && isEspNowActive) {
+      sendMockTelemetry();
+    }
+    vTaskDelayUntil(&xLastWakeTime, xFrequency);
+  }
 }
 
 void sendTelegramMessage(String text) {
@@ -467,11 +578,15 @@ void syncAllLogs(bool isWarmReboot) {
 
   RadioMode prevRadioMode = currentRadioMode;
   if (!isWarmReboot) {
-    // If running in-place, pause current AP if running
+    // If running in-place, pause current AP or ESP-NOW if running
     if (isApActive) {
       server.stop();
       WiFi.softAPdisconnect(true);
       isApActive = false;
+    }
+    if (isEspNowActive) {
+      esp_now_deinit();
+      isEspNowActive = false;
     }
   }
 
@@ -906,14 +1021,29 @@ void updateOLED(String customMessage) {
   
   // Line 2: Accuracy (HDOP)
   if (gps.location.isValid()) {
-    snprintf(buf, sizeof(buf), "HDOP: %.1f", gps.hdop.hdop());
+    double hdopVal = gps.hdop.hdop();
+    int h_int = (int)hdopVal;
+    int h_dec = (int)(fabs(hdopVal - (double)h_int) * 10.0);
+    snprintf(buf, sizeof(buf), "HDOP: %d.%d", h_int, h_dec);
     u8g2.drawStr(0, 25, buf);
   } else {
     u8g2.drawStr(0, 25, "Waiting for fix...");
   }
   
   // Line 3: Radio / Sync Status
-  u8g2.drawStr(0, 40, radioStatusStr.c_str());
+  if (currentRadioMode == RADIO_MOCK_ESP_NOW) {
+    char mockBuf[32];
+    int d_int = (int)currentMockDelta;
+    int d_dec = (int)(fabsf(currentMockDelta - (float)d_int) * 10.0f);
+    if (currentMockDelta < 0.0f && d_int == 0) {
+      snprintf(mockBuf, sizeof(mockBuf), "MOCK: -0.%d km/h", d_dec);
+    } else {
+      snprintf(mockBuf, sizeof(mockBuf), "MOCK: %+d.%d km/h", d_int, d_dec);
+    }
+    u8g2.drawStr(0, 40, mockBuf);
+  } else {
+    u8g2.drawStr(0, 40, radioStatusStr.c_str());
+  }
   
   // Line 4: Logging Status or Custom Sync Status
   if (customMessage != "") {
@@ -986,7 +1116,8 @@ void setup() {
 
   Serial.begin(115200);
   Serial.println(F("Starting GPS Logger (Milestone 5)..."));
-  Serial.printf("Reset reason: %d\n", (int)esp_reset_reason());
+  esp_reset_reason_t rstReason = esp_reset_reason();
+  Serial.printf("Reset reason: %d [%s]\n", (int)rstReason, getResetReasonStr(rstReason));
 
   // Initialize SD with 40MHz SPI (default is 4MHz) for maximum read speed
   if (!SD.begin(5, SPI, 40000000)) {
@@ -1003,6 +1134,12 @@ void setup() {
   initPin(getPinForButton(appConfig.btn_rate));
   initPin(getPinForButton(appConfig.btn_sync));
   initPin(getPinForButton(appConfig.btn_wifi));
+
+  Serial.printf("[BUTTON CONFIG] Start/Stop: GPIO %d, Rate: GPIO %d, Sync: GPIO %d, Wifi/Radio: GPIO %d\n",
+                getPinForButton(appConfig.btn_start_stop),
+                getPinForButton(appConfig.btn_rate),
+                getPinForButton(appConfig.btn_sync),
+                getPinForButton(appConfig.btn_wifi));
 
   if (bootIntoSync) {
     bootIntoSync = false;
@@ -1039,7 +1176,7 @@ void setup() {
   btEverStarted = false;
   currentRadioMode = RADIO_OFF;
   radioStatusStr = "Radio: OFF";
-  Serial.println(F("Radios default to OFF. Press Button 2 (GPIO 27) to cycle: AP -> BT -> AP+BT -> OFF."));
+  Serial.println(F("Radios default to OFF. Press Button 2 (GPIO 27) to cycle: AP -> MOCK -> BT -> OFF."));
 
   // Web Server Routing
   server.on("/", handleRoot);
@@ -1058,6 +1195,9 @@ void setup() {
     updateOLED();
   }
   
+  // Dedicated background task for high-precision 10Hz ESP-NOW telemetry
+  xTaskCreatePinnedToCore(mockTelemetryTask, "mock_telemetry", 2048, NULL, 2, NULL, 0);
+
   Serial.println(F("======================================="));
   Serial.println(F("R9 GPS Logger - Milestone 5"));
   Serial.println(F("WiFi: R9-GPS-Logger (Open)"));
@@ -1074,6 +1214,41 @@ void loop() {
     server.handleClient();
   }
 
+  // Serial debug commands
+  while (Serial.available()) {
+    char c = Serial.read();
+    if (c == '2' || c == 'r') {
+      Serial.println(F("[SERIAL CMD] Simulating Button 2 (Radio cycle)..."));
+      cycleRadioMode();
+      forceOledUpdate = true;
+    } else if (c == '1' || c == 's') {
+      Serial.println(F("[SERIAL CMD] Simulating Button 1 (Sync)..."));
+      syncAllLogs(false);
+      forceOledUpdate = true;
+    } else if (c == '4' || c == 'l') {
+      Serial.println(F("[SERIAL CMD] Simulating Button 4 (Start/Stop logging)..."));
+      if (isLogging) stopLogging(); else startLogging();
+      forceOledUpdate = true;
+    } else if (c == '3') {
+      Serial.println(F("[SERIAL CMD] Simulating Button 3 (Rate toggle)..."));
+      if (currentGpsRate == 1) currentGpsRate = 5;
+      else if (currentGpsRate == 5) currentGpsRate = 10;
+      else currentGpsRate = 1;
+      appConfig.log_frequency_hz = currentGpsRate;
+      saveConfig();
+      myGNSS.setNavigationFrequency(currentGpsRate);
+      forceOledUpdate = true;
+    } else if (c == 'c' || c == '?') {
+      Serial.printf("[STATUS] RadioMode: %d, AP: %d, BT: %d, btEverStarted: %d, ESP-NOW: %d\n",
+                    currentRadioMode, isApActive, isBtActive, btEverStarted, isEspNowActive);
+      Serial.printf("[PINS] StartStop: %d, Rate: %d, Sync: %d, Wifi: %d\n",
+                    getPinForButton(appConfig.btn_start_stop),
+                    getPinForButton(appConfig.btn_rate),
+                    getPinForButton(appConfig.btn_sync),
+                    getPinForButton(appConfig.btn_wifi));
+    }
+  }
+
   // 1. Handle BOOT Button (Toggle Start/Stop)
   int reading = digitalRead(BOOT_BUTTON);
   if (reading != lastButtonState) {
@@ -1085,6 +1260,7 @@ void loop() {
       buttonState = reading;
       forceOledUpdate = true;
       if (buttonState == LOW) { // Button was just pressed
+        Serial.println(F("[BTN TRIGGER] BOOT button (GPIO 0) pressed!"));
         if (isLogging) stopLogging();
         else startLogging();
       }
@@ -1104,6 +1280,7 @@ void loop() {
       extButtonState = extReading;
       forceOledUpdate = true;
       if (extButtonState == LOW) { // Button was just pressed
+        Serial.printf("[BTN TRIGGER] Start/Stop button (GPIO %d) pressed!\n", extPin);
         if (isLogging) stopLogging();
         else startLogging();
       }
@@ -1123,6 +1300,7 @@ void loop() {
       rateButtonState = rateReading;
       forceOledUpdate = true;
       if (rateButtonState == LOW) { // Button was just pressed
+        Serial.printf("[BTN TRIGGER] Rate toggle button (GPIO %d) pressed!\n", ratePin);
         setPersistentStatus("");
         
         if (currentGpsRate == 1) currentGpsRate = 5;
@@ -1156,6 +1334,7 @@ void loop() {
       syncButtonState = syncReading;
       forceOledUpdate = true;
       if (syncButtonState == LOW) { // Button was just pressed
+        Serial.printf("[BTN TRIGGER] Sync button (GPIO %d) pressed! (btEverStarted=%d)\n", syncPin, (int)btEverStarted);
         if (!isLogging) {
           if (btEverStarted) {
             Serial.println(F("Bluetooth was active; performing warm reboot into clean SYNC mode..."));
@@ -1190,6 +1369,7 @@ void loop() {
       wifiButtonState = wifiReading;
       forceOledUpdate = true;
       if (wifiButtonState == LOW) { // Button was just pressed
+        Serial.printf("[BTN TRIGGER] Radio Cycle button (GPIO %d) pressed! (Current mode: %d)\n", wifiPin, (int)currentRadioMode);
         cycleRadioMode();
       }
     }
@@ -1242,10 +1422,14 @@ void loop() {
     }
   } else {
     // Standby
+    static bool solidGreenSet = false;
     if (gps.location.isValid()) {
-      // Green (Solid)
-      setNeoPixel(0, 255, 0);
+      if (!solidGreenSet) {
+        setNeoPixel(0, 255, 0);
+        solidGreenSet = true;
+      }
     } else {
+      solidGreenSet = false;
       // Yellow (Blinking)
       if (millis() - lastBlinkTime > 500) {
         blinkState = !blinkState;
@@ -1267,7 +1451,7 @@ void loop() {
   } else
 #endif
   {
-    unsigned long oledDelay = isLogging ? 1000 : 2000;
+    unsigned long oledDelay = (currentRadioMode == RADIO_MOCK_ESP_NOW) ? 200 : (isLogging ? 1000 : 2000);
     if (millis() - lastDebugTime > oledDelay) {
       lastDebugTime = millis();
       updateOLED();

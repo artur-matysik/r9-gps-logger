@@ -37,4 +37,11 @@
 #define DEFAULT_BTN_START_STOP 4 // Button 4 (GPIO 32)
 #define DEFAULT_BTN_RATE       3 // Button 3 (GPIO 33)
 #define DEFAULT_BTN_SYNC       1 // Button 1 (GPIO 14)
-#define DEFAULT_BTN_WIFI       2 // Button 2 (GPIO 27) -> Toggles Wi-Fi AP On/Off
+#define DEFAULT_BTN_WIFI       2 // Button 2 (GPIO 27) -> Cycles Radio Modes (OFF -> AP -> MOCK -> BT)
+
+// ESP-NOW Cockpit Receiver & Mock Telemetry Settings
+#define ESPNOW_WIFI_CHANNEL     1      // 2.4GHz Wi-Fi channel for ESP-NOW (must match receiver)
+#define MOCK_SPEED_DELTA_MIN  -10.0f   // km/h: Lower delta bound (slower than reference)
+#define MOCK_SPEED_DELTA_MAX    5.0f   // km/h: Upper delta bound (faster than reference)
+#define MOCK_SPEED_PERIOD_MS   6000    // Full oscillation period in milliseconds
+#define MOCK_SEND_INTERVAL_MS   100    // Send interval in milliseconds (100ms = 10Hz)

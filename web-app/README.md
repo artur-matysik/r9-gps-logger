@@ -51,7 +51,9 @@ React-based Progressive Web App (PWA) designed to visualize, parse, and analyze 
 ## Quickstart & Local Development
 
 ### Prerequisites
-* Node.js v20+ and npm.
+* **Node.js v20+ and npm:**
+  * Verify: `node -v` (must report `v20.x.x` or higher) and `npm -v`.
+  * Install (Windows): Run `winget install OpenJS.NodeJS.LTS` in PowerShell or download the installer from [nodejs.org](https://nodejs.org/). Restart your terminal after installation so `node` and `npm` are added to your PATH.
 * A Google Maps JavaScript API Key (configured with Maps JavaScript API enabled).
 
 ### Setup
@@ -66,20 +68,22 @@ React-based Progressive Web App (PWA) designed to visualize, parse, and analyze 
    VITE_GOOGLE_MAPS_API_KEY=your_actual_key_here
    ```
 
-2. **Start Backend (Required for session persistence):**
+2. **Start Backend (Terminal 1 — Required for session persistence):**
    ```bash
-   cd ../backend
+   cd backend
    npm install
    npm run dev
    ```
+   The backend API will start on `http://localhost:3000`. Leave this terminal running.
 
-3. **Start Web App Frontend:**
+3. **Start Web App Frontend (Terminal 2):**
+   Open a **second terminal window**:
    ```bash
-   cd ../web-app
+   cd web-app
    npm install
    npm run dev
    ```
-   Open `http://localhost:5173` in your browser.
+   Once Vite starts, open `http://localhost:5173` in your browser.
 
 ---
 
@@ -90,18 +94,26 @@ React-based Progressive Web App (PWA) designed to visualize, parse, and analyze 
 Nothing needs to be started manually on the server — the script deploys **both** the frontend (NGINX) and the backend (Node.js) containers.
 
 **One-time prerequisites:**
-1. **Server:** Linux host with Docker + Docker Compose, reachable over SSH (e.g. via Tailscale).
-2. **SSH key login** from your PC to the server (so `ssh`/`scp` don't prompt repeatedly):
+1. **PowerShell Script Execution Policy (Windows):**
+   By default, Windows blocks script execution (`UnauthorizedAccess` / `PSSecurityException`). Allow scripts for your user profile (no administrator rights needed):
+   ```powershell
+   Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope CurrentUser
+   ```
+   *(Alternatively, invoke the script with bypass: `powershell -ExecutionPolicy Bypass -File .\deploy.ps1`)*
+2. **Local Node.js & npm:** Node.js v20+ must be installed locally because `deploy.ps1` builds the production bundle (`npm run build`) before transferring files to the remote server.
+3. **Server:** Linux host with Docker + Docker Compose, reachable over SSH (e.g. via Tailscale).
+4. **SSH key login** from your PC to the server (so `ssh`/`scp` don't prompt repeatedly):
    ```powershell
    ssh-keygen -t ed25519            # if you don't have a key yet
    type $env:USERPROFILE\.ssh\id_ed25519.pub | ssh <user>@<host> "cat >> ~/.ssh/authorized_keys"
    ```
-3. **Deployment target in `web-app/.env`** (gitignored; see `.env.example`):
+5. **Deployment target in `web-app/.env`** (gitignored; see `.env.example`):
    ```env
    DEPLOY_HOST=<YOUR_SSH_USER>@<YOUR_HOMELAB_IP>
    DEPLOY_REMOTE_DIR=~/r9-gps-logger
-   DEPLOY_PUBLIC_URL=<YOUR_TAILSCALE_URL>
+   DEPLOY_PUBLIC_URL=<YOUR_TAILSCALE_URL>/gps-logger
    ```
+   *(Note: If `DEPLOY_PUBLIC_URL` contains a subfolder path like `/gps-logger`, `deploy.ps1` automatically builds Vite with the matching base path and configures API routing accordingly).*
 
 **Deploy:**
 ```powershell
@@ -135,8 +147,15 @@ docker compose up -d --build
 The application will be served on port `80`, with API requests forwarded to the backend on port `3000`.
 
 ### Remote Access (Tailscale)
-To access the app securely over the internet without exposing public router ports:
-```bash
-sudo tailscale funnel --bg 80
-```
-This serves the application over your private Tailscale URL with automatic HTTPS.
+To route the app under a subpath (e.g. `/gps-logger`):
+
+* **Tailscale Funnel (Public internet via HTTPS):**
+  ```bash
+  sudo tailscale funnel --bg --set-path=/gps-logger http://127.0.0.1:80
+  ```
+* **Tailscale Serve (Private Tailnet only):**
+  ```bash
+  sudo tailscale serve --bg --set-path=/gps-logger http://127.0.0.1:80
+  ```
+
+*(To reset or view current routing rules: `tailscale serve status` or `sudo tailscale serve reset` / `sudo tailscale funnel reset`).*

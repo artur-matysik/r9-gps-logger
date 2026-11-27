@@ -3,7 +3,7 @@ import { Calendar, ChevronDown, ChevronRight, Trash2, Edit2, X, Save, Clock, Map
 import * as turf from '@turf/turf';
 import { formatLapTime } from '../utils/lapTimer';
 import type { Lap } from '../utils/lapTimer';
-import { fetchSessions, deleteSession, updateSession, getSessionExportUrl } from '../utils/api';
+import { fetchSessions, deleteSession, updateSession, getSessionExportUrl, API_BASE } from '../utils/api';
 import type { SessionMeta } from '../utils/api';
 import type { TrackPoint } from '../utils/telemetryParser';
 import { getSavedTracks, fetchRemoteTracks } from '../utils/trackManager';
@@ -60,7 +60,7 @@ export default function SessionSidebar({
 
   // Fetch initial config and populate track/rider dropdown options
   useEffect(() => {
-    fetch('/api/config')
+    fetch(`${API_BASE}/config`)
       .then(r => r.json())
       .then(cfg => {
         setConfig(cfg);

@@ -2,6 +2,8 @@ import { parseTelemetryFile } from './telemetryParser';
 import type { TrackPoint } from './telemetryParser';
 import { getCachedSessionPoints, cacheSessionPoints, invalidateSessionCache } from './sessionCache';
 
+export const API_BASE = `${(import.meta.env.BASE_URL || '/').replace(/\/$/, '')}/api`;
+
 export interface SessionMeta {
   id: string;
   original_filename: string;
@@ -25,7 +27,7 @@ export async function uploadSession(file: File, metadata: { rider_name?: string,
   if (metadata.track_name) formData.append('track_name', metadata.track_name);
   if (metadata.force) formData.append('force', 'true');
 
-  const res = await fetch('/api/sessions/upload', {
+  const res = await fetch(`${API_BASE}/sessions/upload`, {
     method: 'POST',
     body: formData,
   });
@@ -48,7 +50,7 @@ export async function fetchSessions(filters: { rider_name?: string, track_name?:
   if (filters.date) cleanFilters.date = filters.date;
   
   const query = new URLSearchParams(cleanFilters).toString();
-  const res = await fetch(`/api/sessions?${query}`);
+  const res = await fetch(`${API_BASE}/sessions?${query}`);
   if (!res.ok) throw new Error('Failed to fetch sessions');
   return res.json();
 }
@@ -64,7 +66,7 @@ export async function fetchSessionData(id: string): Promise<TrackPoint[]> {
   }
 
   // 2. Fetch from backend
-  const res = await fetch(`/api/sessions/${id}/data`);
+  const res = await fetch(`${API_BASE}/sessions/${id}/data`);
   if (!res.ok) throw new Error('Failed to fetch session data');
 
   const contentType = res.headers.get('content-type') || '';
@@ -94,13 +96,13 @@ export async function fetchSessionData(id: string): Promise<TrackPoint[]> {
 }
 
 export async function deleteSession(id: string): Promise<void> {
-  const res = await fetch(`/api/sessions/${id}`, { method: 'DELETE' });
+  const res = await fetch(`${API_BASE}/sessions/${id}`, { method: 'DELETE' });
   if (!res.ok) throw new Error('Failed to delete session');
   await invalidateSessionCache(id);
 }
 
 export async function updateSession(id: string, updates: Partial<SessionMeta>): Promise<SessionMeta> {
-  const res = await fetch(`/api/sessions/${id}`, {
+  const res = await fetch(`${API_BASE}/sessions/${id}`, {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(updates)
@@ -110,5 +112,5 @@ export async function updateSession(id: string, updates: Partial<SessionMeta>): 
 }
 
 export function getSessionExportUrl(id: string, format: 'vbo' | 'raw' = 'vbo'): string {
-  return `/api/sessions/${id}/export?format=${format}`;
+  return `${API_BASE}/sessions/${id}/export?format=${format}`;
 }

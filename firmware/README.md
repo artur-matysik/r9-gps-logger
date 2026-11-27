@@ -22,7 +22,7 @@ Firmware for the R9 GPS Logger built on the ESP32-WROOM-32E and u-blox NEO-8M GN
 | **SD Card SCK** | **GPIO 18** | SPI Clock (Configured for 40MHz SPI) |
 | **BOOT Button** | **GPIO 0** | Hardcoded to Toggle Logging (Start / Stop) |
 | **Button 1 (SYNC)** | **GPIO 14** | Initiates Sync upload sequence (In-place if BT off; warm reboot if BT active) |
-| **Button 2 (RADIO)** | **GPIO 27** | Cycles Radio Mode: OFF $\rightarrow$ AP $\rightarrow$ BT $\rightarrow$ AP+BT $\rightarrow$ OFF |
+| **Button 2 (RADIO)** | **GPIO 27** | Cycles Radio Mode: OFF $\rightarrow$ AP $\rightarrow$ MOCK $\rightarrow$ BT $\rightarrow$ OFF |
 | **Button 3 (RATE)** | **GPIO 33** | Cycles GPS rate (1Hz $\rightarrow$ 5Hz $\rightarrow$ 10Hz) |
 | **Button 4 (LOG)** | **GPIO 32** | External Toggle Logging button |
 
@@ -36,8 +36,8 @@ Firmware for the R9 GPS Logger built on the ESP32-WROOM-32E and u-blox NEO-8M GN
 * **Blinking Red:** Actively writing a session to the SD card.
 * **Solid Purple/Pink:** Connected to Wi-Fi Hotspot, uploading logs.
 * **2x Cyan Blinks:** Switched to Wi-Fi AP Mode (`Radio: AP (Web)`).
+* **2x White Blinks:** Switched to ESP-NOW Cockpit Telemetry (`Radio: MOCK SEND`).
 * **2x Blue Blinks:** Switched to Bluetooth Classic (`Radio: BT (Chrono)`).
-* **2x Magenta Blinks:** Switched to AP + BT Mode (`Radio: AP + BT`).
 * **2x Yellow/Orange Blinks:** Radios turned OFF (`Radio: OFF`).
 * **3x Green Blinks:** File upload succeeded.
 * **3x Red Blinks:** File upload failed.
@@ -104,7 +104,8 @@ Press **Button 2 (GPIO 27)** to cycle through the available radio modes:
 1. **`Radio: AP (Web)`** (2x Cyan Blinks): Starts the Wi-Fi Access Point (`R9-GPS-Logger`, open). Navigate to `http://192.168.4.1/` to browse logs, change settings, or live monitor telemetry.
 2. **`Radio: BT (Chrono)`** (2x Blue Blinks): Starts Bluetooth Classic SPP (`R9-GPS-Logger`). Pair in Android and select external GPS in RaceChrono.
 3. **`Radio: AP + BT`** (2x Magenta Blinks): Both Web UI Access Point and Bluetooth Classic active concurrently.
-4. **`Radio: OFF`** (2x Yellow Blinks): Turns all radios OFF.
+4. **`Radio: MOCK SEND`** (2x White Blinks): Transmits low-latency ESP-NOW telemetry packets to the cockpit receiver, modulating speed delta between -10 km/h and +5 km/h.
+5. **`Radio: OFF`** (2x Yellow Blinks): Turns all radios OFF.
 
 ### Cloud Sync Behavior (Button 1)
 * **If Bluetooth was NEVER turned on:** Pressing Button 1 performs **100% in-place Wi-Fi sync** without rebooting. It uploads all unsynced sessions to the Android Relay, updates the display, and keeps running seamlessly.

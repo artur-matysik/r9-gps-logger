@@ -1,6 +1,7 @@
 import { useState, useEffect, useRef } from 'react';
 import { Edit2, Trash2, MapPin, Check, Plus, Palette, Timer, Sliders, Eye, Download, Upload } from 'lucide-react';
 import { getSavedTracks, fetchRemoteTracks, deleteTrack, editTrack, saveTrack, exportTrackToFile, parseTrackFile } from '../utils/trackManager';
+import { API_BASE } from '../utils/api';
 import type { SavedTrack } from '../utils/trackManager';
 import type { DisplayOptions } from '../utils/displayOptions';
 
@@ -45,7 +46,7 @@ export default function ConfigPanel({
   const [bikes, setBikes] = useState<{id: string, name: string, isDefault: boolean}[]>([]);
 
   useEffect(() => {
-    fetch('/api/config')
+    fetch(`${API_BASE}/config`)
       .then(r => {
         if (!r.ok) throw new Error('API not ready');
         return r.json();
@@ -69,7 +70,7 @@ export default function ConfigPanel({
     setRiders(newRiders);
     setBikes(newBikes);
     try {
-      const res = await fetch('/api/config', {
+      const res = await fetch(`${API_BASE}/config`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ riders: newRiders, bikes: newBikes })
