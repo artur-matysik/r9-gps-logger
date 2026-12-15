@@ -43,8 +43,8 @@ Tracks are defined with a comprehensive multi-feature model:
 
 ### 4. Cornering Telemetry & Guidance Engine (`src/utils/turnAnalyzer.ts`)
 Extracts cornering performance metrics for any lap:
+* **Turn Time (`durationMs`):** Interpolated elapsed duration from `turn.entryGate` crossing to `turn.exitGate` crossing.
 * **Entry Speed:** Interpolated speed at `turn.entryGate` crossing.
-* **Midpoint Speed:** Speed at 50% cumulative distance along the turn trajectory.
 * **Lowest Speed ($v_{\text{min}}$):** Minimum speed recorded between entry and exit gate crossings.
 * **Exit Speed:** Interpolated speed at `turn.exitGate` crossing.
 * **Actual Apex Location & Curb Distance:** Identifies GPS coordinate of $v_{\text{min}}$ and calculates distance in meters to the defined curb apex using `turf.distance`.
@@ -65,7 +65,7 @@ Extracts cornering performance metrics for any lap:
   - **Entire Day:** Aggregates all sessions and laps recorded on that date, calculating day-wide bests, multi-session corner/sector progressions, and cross-session comparison tables.
   - **Session:** Evaluates all laps within the currently selected session, identifying session bests, averages, and lap-by-lap comparison matrices.
   - **Particular Lap:** Isolates a specific lap with highlighted trajectory on map, detailed cornering/sector KPI gauges, deltas vs reference line, and coaching feedback.
-* **Turn Dashboard:** Dropdown turn selector with prev/next controls, map auto-zoom tightly framing the corner boundaries with maximal available zoom, and entry/midpoint/lowest ($v_{\text{min}}$)/exit speed telemetry. The "Apex Curb Dist" metric is completely removed from the dashboard and comparison table. The lap-by-lap turn comparison table shows strictly four columns: `Lap`, `Entry`, `Slowest`, and `Exit`, strictly filtered to enabled turns.
+* **Turn Dashboard:** Dropdown turn selector with prev/next controls, map auto-zoom tightly framing the corner boundaries with maximal available zoom, and Turn Time (entry to exit), Entry Speed, Lowest Speed ($v_{\text{min}}$), and Exit Speed telemetry. The "Apex Curb Dist" and "Midpoint Speed" metrics are completely removed from the dashboard and comparison table. The lap-by-lap turn comparison table shows strictly five columns: `Lap`, `Time` (Turn Time), `Entry`, `Slowest`, and `Exit`, strictly filtered to enabled turns.
 * **Sector Dashboard:** Dropdown sector selector with prev/next controls, map auto-zoom tightly framing the timing sector, and split times/speeds comparison matrix.
 * **Pre-Lap & Post-Lap Detection Engine (`src/utils/lapTimer.ts`):**
   - Sessions are evaluated as a unified sequence without aggressive stint splitting, preventing spurious micro-stints caused by stationary pit stops, slow warm-ups, or initial GPS lock acquisition.

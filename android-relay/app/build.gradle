@@ -3,16 +3,29 @@ plugins {
     id 'kotlin-android'
 }
 
+def localProps = new Properties()
+def localPropsFile = rootProject.file('local.properties')
+if (localPropsFile.exists()) {
+    localPropsFile.withInputStream { localProps.load(it) }
+}
+def defaultTargetIps = (localProps.getProperty('DEFAULT_TARGET_IPS') ?: '').trim().replace('"', '\\"')
+
 android {
     namespace 'com.r9.relay123'
     compileSdk 34
+
+    buildFeatures {
+        buildConfig true
+    }
 
     defaultConfig {
         applicationId "com.r9.relay123"
         minSdk 26
         targetSdk 34
-        versionCode 3
-        versionName "3.0"
+        versionCode 4
+        versionName "4.0"
+
+        buildConfigField "String", "DEFAULT_TARGET_IPS", "\"${defaultTargetIps}\""
     }
 
     buildTypes {

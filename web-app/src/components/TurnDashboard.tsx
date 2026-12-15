@@ -1,8 +1,9 @@
 import { useEffect, useMemo } from 'react';
-import { ChevronLeft, ChevronRight, Route, Gauge, TrendingUp, AlertCircle, Award } from 'lucide-react';
+import { ChevronLeft, ChevronRight, Route, Gauge, TrendingUp, AlertCircle, Award, Timer } from 'lucide-react';
 import type { TrackTurn, SavedTrack, ReferenceLine } from '../utils/trackManager';
 import type { TurnMetric } from '../utils/turnAnalyzer';
 import type { Lap } from '../utils/lapTimer';
+import { formatSectorTime } from '../utils/lapTimer';
 
 export interface TurnDashboardProps {
   track: SavedTrack | null;
@@ -114,13 +115,14 @@ export default function TurnDashboard({
 
   // Aggregated session metrics for this turn
   const sessionEntrySpeeds = sessionTurnPasses.map(p => p.metric.entrySpeedKmH);
-  const sessionMidpointSpeeds = sessionTurnPasses.map(p => p.metric.midpointSpeedKmH);
   const sessionMinSpeeds = sessionTurnPasses.map(p => p.metric.minSpeedKmH);
   const sessionExitSpeeds = sessionTurnPasses.map(p => p.metric.exitSpeedKmH);
+  const sessionDurations = sessionTurnPasses.map(p => p.metric.durationMs).filter(d => d > 0);
 
   const bestSessionLowest = sessionMinSpeeds.length > 0 ? Math.max(...sessionMinSpeeds) : 0;
+  const bestSessionDuration = sessionDurations.length > 0 ? Math.min(...sessionDurations) : null;
+  const avgSessionDuration = sessionDurations.length > 0 ? sessionDurations.reduce((a, b) => a + b, 0) / sessionDurations.length : null;
   const avgSessionEntry = sessionEntrySpeeds.length > 0 ? sessionEntrySpeeds.reduce((a, b) => a + b, 0) / sessionEntrySpeeds.length : 0;
-  const avgSessionMid = sessionMidpointSpeeds.length > 0 ? sessionMidpointSpeeds.reduce((a, b) => a + b, 0) / sessionMidpointSpeeds.length : 0;
   const avgSessionMin = sessionMinSpeeds.length > 0 ? sessionMinSpeeds.reduce((a, b) => a + b, 0) / sessionMinSpeeds.length : 0;
   const avgSessionExit = sessionExitSpeeds.length > 0 ? sessionExitSpeeds.reduce((a, b) => a + b, 0) / sessionExitSpeeds.length : 0;
 
@@ -172,7 +174,7 @@ export default function TurnDashboard({
       </div>
 
       <div className="p-3 sm:p-4 space-y-4">
-        {/* Core Speeds Dashboard (Entry, Midpoint, Lowest, Exit) */}
+        {/* Core Speeds & Turn Time Dashboard (Turn Time, Entry, Lowest, Exit) */}
         <div>
           <div className="flex items-center justify-between mb-2">
             <span className="text-xs font-bold uppercase tracking-wider text-neutral-400 flex items-center gap-1.5">
@@ -187,7 +189,29 @@ export default function TurnDashboard({
           </div>
 
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
-            {/* 1. Entry Speed */}
+            {/* 1. Turn Time (Entry to Exit) */}
+            <div className="bg-neutral-950 p-2.5 rounded-lg border border-emerald-500/30 bg-emerald-950/10">
+              <div className="text-[10px] text-emerald-400 font-semibold uppercase flex items-center gap-1">
+                <span>Turn Time</span>
+                <Timer className="w-3 h-3 text-emerald-400" />
+              </div>
+              <div className="text-xl font-mono font-bold text-emerald-300 mt-0.5">
+                {selectedLapNumber !== null && currentMetric
+                  ? (currentMetric.durationMs > 0 ? `${formatSectorTime(currentMetric.durationMs)}s` : '--')
+                  : bestSessionDuration !== null ? `${formatSectorTime(bestSessionDuration)}s` : '--'}
+              </div>
+              <div className="text-[9px] text-neutral-400 mt-1">
+                {selectedLapNumber !== null && currentMetric ? (
+                  currentMetric.durationMs > 0 && bestSessionDuration !== null ? (
+                    <span className={currentMetric.durationMs <= bestSessionDuration ? 'text-emerald-400 font-bold' : 'text-neutral-400'}>
+                      {currentMetric.durationMs <= bestSessionDuration ? 'Fastest in session' : `+${((currentMetric.durationMs - bestSessionDuration) / 1000).toFixed(3)}s vs best`}
+                    </span>
+                  ) : 'Entry to exit'
+                ) : avgSessionDuration !== null ? `Avg: ${formatSectorTime(avgSessionDuration)}s (best)` : 'Entry to exit'}
+              </div>
+            </div>
+
+            {/* 2. Entry Speed */}
             <div className="bg-neutral-950 p-2.5 rounded-lg border border-neutral-800">
               <div className="text-[10px] text-cyan-400 font-semibold uppercase">Entry Speed</div>
               <div className="text-xl font-mono font-bold text-white mt-0.5">
@@ -204,20 +228,6 @@ export default function TurnDashboard({
                     </span>
                   ) : 'At braking line'
                 ) : sessionTurnPasses.length > 0 ? `Session avg: ${avgSessionEntry.toFixed(1)} km/h` : 'No passes recorded'}
-              </div>
-            </div>
-
-            {/* 2. Midpoint Speed */}
-            <div className="bg-neutral-950 p-2.5 rounded-lg border border-neutral-800">
-              <div className="text-[10px] text-indigo-400 font-semibold uppercase">Midpoint Speed</div>
-              <div className="text-xl font-mono font-bold text-white mt-0.5">
-                {selectedLapNumber !== null && currentMetric
-                  ? `${currentMetric.midpointSpeedKmH.toFixed(1)}`
-                  : sessionTurnPasses.length > 0 ? `${avgSessionMid.toFixed(1)}` : '--'}
-                <span className="text-[10px] text-neutral-500 font-normal ml-1">km/h</span>
-              </div>
-              <div className="text-[9px] text-neutral-400 mt-1">
-                {selectedLapNumber !== null && currentMetric ? '50% corner distance' : (sessionTurnPasses.length > 0 ? `Session avg: ${avgSessionMid.toFixed(1)} km/h` : 'No passes recorded')}
               </div>
             </div>
 
@@ -300,6 +310,7 @@ export default function TurnDashboard({
                 <thead className="bg-neutral-950 text-[10px] uppercase text-neutral-400 font-semibold border-b border-neutral-800">
                   <tr>
                     <th className="py-2 px-2.5">Lap</th>
+                    <th className="py-2 px-2 text-right">Time</th>
                     <th className="py-2 px-2 text-right">Entry</th>
                     <th className="py-2 px-2 text-right">Slowest</th>
                     <th className="py-2 px-2 text-right">Exit</th>
@@ -309,6 +320,7 @@ export default function TurnDashboard({
                   {sessionTurnPasses.map(({ lapNumber, metric }) => {
                     const isSelected = selectedLapNumber === lapNumber;
                     const isBestLowest = metric.minSpeedKmH === bestSessionLowest;
+                    const isBestTime = bestSessionDuration !== null && metric.durationMs === bestSessionDuration;
 
                     return (
                       <tr
@@ -320,7 +332,11 @@ export default function TurnDashboard({
                       >
                         <td className="py-2 px-2.5 font-sans font-semibold flex items-center gap-1.5">
                           <span>{lapNumber === 0 ? 'Pre' : lapNumber < 0 ? 'Post' : `L${lapNumber}`}</span>
+                          {isBestTime && <Timer className="w-3 h-3 text-emerald-400" />}
                           {isBestLowest && <Award className="w-3 h-3 text-purple-400" />}
+                        </td>
+                        <td className={`py-2 px-2 text-right ${isBestTime ? 'text-emerald-300 font-bold' : 'text-neutral-200'}`}>
+                          {metric.durationMs > 0 ? `${formatSectorTime(metric.durationMs)}s` : '--'}
                         </td>
                         <td className="py-2 px-2 text-right text-cyan-400">{metric.entrySpeedKmH.toFixed(1)}</td>
                         <td className={`py-2 px-2 text-right ${isBestLowest ? 'text-purple-300 font-bold' : 'text-white'}`}>

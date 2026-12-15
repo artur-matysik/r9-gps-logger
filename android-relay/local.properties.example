@@ -1,0 +1,3 @@
+# Copy this file to local.properties (gitignored) before building the APK.
+# Comma-separated priority list of Homelab target IPs (LAN -> Tailscale -> Public)
+DEFAULT_TARGET_IPS=<YOUR_HOMELAB_LAN_IP>, <YOUR_HOMELAB_TAILSCALE_IP>

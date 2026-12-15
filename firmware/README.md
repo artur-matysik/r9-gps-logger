@@ -28,20 +28,31 @@ Firmware for the R9 GPS Logger built on the ESP32-WROOM-32E and u-blox NEO-8M GN
 
 ---
 
-## Status LED Feedback (WS2812)
+## Status LED Feedback (WS2812 — Blind Operation Guide)
 
+### Continuous States
 * **Solid Blue:** Booting and initializing peripherals.
-* **Blinking Yellow:** GPS active, waiting for satellite fix.
-* **Solid Green:** GPS has a valid 2D/3D fix.
-* **Blinking Red:** Actively writing a session to the SD card.
-* **Solid Purple/Pink:** Connected to Wi-Fi Hotspot, uploading logs.
-* **2x Cyan Blinks:** Switched to Wi-Fi AP Mode (`Radio: AP (Web)`).
-* **2x White Blinks:** Switched to ESP-NOW Cockpit Telemetry (`Radio: MOCK SEND`).
-* **2x Blue Blinks:** Switched to Bluetooth Classic (`Radio: BT (Chrono)`).
-* **2x Yellow/Orange Blinks:** Radios turned OFF (`Radio: OFF`).
-* **3x Green Blinks:** File upload succeeded.
-* **3x Red Blinks:** File upload failed.
-* **3x Yellow Blinks:** Could not connect to Wi-Fi Hotspot.
+* **Double-Red Pulse (every ~1s):** SD card missing or failed to mount.
+* **Blinking Yellow (500ms):** Standby — waiting for GPS satellite fix.
+* **Solid Green:** Standby — GPS locked & SD ready.
+* **Red Heartbeat (700ms ON / 300ms OFF):** **RECORDING** with valid GPS lock.
+* **Alternating Red ↔ Yellow (300ms):** **RECORDING** without GPS lock.
+
+### Action & Sync Confirmations
+* **3x Fast Red:** Recording **STARTED**.
+* **2x Long Green:** Recording **STOPPED** (saved with valid GPS fix).
+* **3x Orange/Yellow:** Recording **STOPPED** (saved as `_NOFIX.txt`, no GPS fix).
+* **4x Fast Red:** SD error (missing card or open failed).
+* **Fast Blinking Purple:** Sync — connecting to Wi-Fi Hotspot.
+* **Solid Purple → Alternating Purple ↔ Cyan:** Sync — connected & actively uploading (toggles every 10%).
+* **2x Fast Green / 3x Fast Red:** Per-file upload OK / failed.
+* **3x Long Bright Green:** Sync finished — all files OK.
+* **2x Slow Cyan/Teal:** Sync finished — no new files.
+* **3x Alternating Red ↔ Purple:** Sync finished with errors.
+* **4x Fast Yellow:** Sync aborted — Wi-Fi Hotspot unreachable.
+* **3x Fast Red ↔ Yellow:** Sync refused — stop logging first.
+* **1x / 2x / 3x White Blinks:** GPS rate set to **1 Hz** / **5 Hz** / **10 Hz**.
+* **2x Cyan / White / Blue / Orange Blinks:** Radio mode switched to `AP` / `MOCK` / `BT` / `OFF`.
 
 ---
 
@@ -108,5 +119,7 @@ Press **Button 2 (GPIO 27)** to cycle through the available radio modes:
 5. **`Radio: OFF`** (2x Yellow Blinks): Turns all radios OFF.
 
 ### Cloud Sync Behavior (Button 1)
+* **Newest-First Ordering:** Unsynced sessions are sorted newest-first (timestamped `/log_YYYYMMDD_...` logs descending) so the most recent track session always uploads first.
+* **No-Fix Protection:** Sessions that never acquired a valid GPS lock are tagged `_NOFIX.txt` when logging stops; they remain on the SD card for diagnostics but are excluded from auto-sync.
 * **If Bluetooth was NEVER turned on:** Pressing Button 1 performs **100% in-place Wi-Fi sync** without rebooting. It uploads all unsynced sessions to the Android Relay, updates the display, and keeps running seamlessly.
 * **If Bluetooth was activated:** Pressing Button 1 automatically triggers a clean warm reboot into sync mode (`bootIntoSync` in RTC memory), ensuring 100% of the 2.4 GHz radio airtime is dedicated to the high-speed upload before rebooting back to normal mode.

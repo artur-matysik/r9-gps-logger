@@ -8,7 +8,7 @@ React-based Progressive Web App (PWA) designed to visualize, parse, and analyze 
 
 * **Expanded Top Navigation & Compact Mobile-Friendly Header:**
   - **Laps:** Full-session GPS trajectory map, sector/turn overlays, and real-time synchronized ECharts speed curves.
-  - **Turns:** Dedicated cornering dashboard with dropdown turn selector, maximal available map auto-zoom tightly framing the corner, session-focused corner telemetry (entry speed, midpoint speed, lowest speed $v_{\text{min}}$ / apex, exit speed), and clean lap-by-lap comparison table (lap, entry, slowest, exit).
+  - **Turns:** Dedicated cornering dashboard with dropdown turn selector, maximal available map auto-zoom tightly framing the corner, session-focused corner telemetry (turn time from entry to exit, entry speed, lowest speed $v_{\text{min}}$ / apex, exit speed), and clean lap-by-lap comparison table (lap, turn time, entry, slowest, exit).
   - **Sectors:** Multi-sector split timing matrix, theoretical best lap calculation, and sector entry/exit/min/top speed analysis.
   - **Statistics & Config:** Overall rider and track aggregations, hardware configurations, and track management. Track editing and creation are initiated strictly through Config.
   - **Compact Header Controls:** Small icon upload button positioned between app title and track name; "Edit Track" removed from the main panel to streamline mobile and desktop viewport real estate.
@@ -29,9 +29,9 @@ React-based Progressive Web App (PWA) designed to visualize, parse, and analyze 
   - **Track Export & Import:** In Config → Manage Tracks, the download button on each track saves its complete definition (start/finish gate, sectors, turns, reference lines, map offset) as `<Track_Name>.track.json`. **Import Track** loads such a file; if a track with the same ID or name already exists, you can overwrite it or import it as a copy.
 * **Lap & Sector Detection:** Powered by Turf.js geospatial math with sub-millisecond interpolated split times and Theoretical Best Lap calculation.
 * **Turn Cornering Analytics & Coaching:**
-  - Entry speed, Midpoint speed, Lowest / Apex speed ($v_{\text{min}}$), and Exit speed per corner.
+  - Turn time (elapsed time from entry gate to exit gate), Entry speed, Lowest / Apex speed ($v_{\text{min}}$), and Exit speed per corner.
   - Speed deltas and guidance alerts focused strictly on entry speed and exit speed deltas vs reference line; fallback to clean standard statistics when no reference line is present.
-  - Lap-by-lap comparison table filtered strictly to enabled turns with columns for Lap, Entry, Slowest ($v_{\text{min}}$), and Exit.
+  - Lap-by-lap comparison table filtered strictly to enabled turns with columns for Lap, Time (turn duration), Entry, Slowest ($v_{\text{min}}$), and Exit.
 * **Synchronized Telemetry Chart:** Apache ECharts speed-distance curve synced in real time with the map position marker.
 * **Display Options & Line Styling Customization:**
   - **Laps by Color:** Dynamically calculates distinct, vibrant colors across the 360° color wheel for any number of laps using golden angle distribution, matching map paths and chart curves 1:1.

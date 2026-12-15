@@ -267,6 +267,16 @@ export default function SessionSidebar({
           dayGroups.map(group => {
             const isDayExpanded = expandedDays.has(group.dateKey);
 
+            const dayBestLapMs = group.sessions.reduce<number | null>((best, s) => {
+              const sBest = (s.id === currentSessionId && bestLapMs !== Infinity)
+                ? bestLapMs
+                : s.best_lap_time;
+              if (sBest && sBest > 0 && (best === null || sBest < best)) {
+                return sBest;
+              }
+              return best;
+            }, null);
+
             return (
               <div key={group.dateKey} className="border-b border-neutral-800">
                 {/* Level 1: Day Header (Collapsible) */}
@@ -274,15 +284,20 @@ export default function SessionSidebar({
                   onClick={() => toggleDay(group.dateKey)}
                   className="px-3 py-2 bg-neutral-950/80 hover:bg-neutral-900 cursor-pointer flex items-center justify-between text-xs font-semibold text-neutral-300 transition-colors select-none"
                 >
-                  <div className="flex items-center gap-2">
+                  <div className="flex items-center gap-2 min-w-0">
                     {isDayExpanded ? (
                       <ChevronDown className="w-4 h-4 text-emerald-400 shrink-0" />
                     ) : (
                       <ChevronRight className="w-4 h-4 text-neutral-500 shrink-0" />
                     )}
                     <span className="font-mono text-neutral-200">{group.dateKey}</span>
+                    {dayBestLapMs !== null && (
+                      <span className="text-[11px] text-emerald-400 font-mono font-medium">
+                        ⏱️ {formatLapTime(dayBestLapMs)}
+                      </span>
+                    )}
                   </div>
-                  <div className="flex items-center gap-2 text-[11px] text-neutral-500 font-normal">
+                  <div className="flex items-center gap-2 text-[11px] text-neutral-500 font-normal shrink-0">
                     <span>{group.sessions.length} {group.sessions.length === 1 ? 'session' : 'sessions'}</span>
                   </div>
                 </div>
@@ -343,7 +358,7 @@ export default function SessionSidebar({
                                   if (!displayBestLap) return null;
                                   return (
                                     <span className="text-[11px] text-emerald-400 font-mono font-medium ml-auto mr-1">
-                                      ⏱️ {(displayBestLap / 1000).toFixed(2)}s
+                                      ⏱️ {formatLapTime(displayBestLap)}
                                     </span>
                                   );
                                 })()}

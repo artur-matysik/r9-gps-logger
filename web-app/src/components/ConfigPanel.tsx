@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef } from 'react';
-import { Edit2, Trash2, MapPin, Check, Plus, Palette, Timer, Sliders, Eye, Download, Upload } from 'lucide-react';
+import { Edit2, Trash2, MapPin, Check, Plus, Palette, Timer, Sliders, Eye, Download, Upload, X, Save } from 'lucide-react';
 import { getSavedTracks, fetchRemoteTracks, deleteTrack, editTrack, saveTrack, exportTrackToFile, parseTrackFile } from '../utils/trackManager';
 import { API_BASE } from '../utils/api';
 import type { SavedTrack } from '../utils/trackManager';
@@ -47,6 +47,15 @@ export default function ConfigPanel({
   const [riders, setRiders] = useState<{id: string, name: string, isDefault: boolean}[]>([]);
   const [bikes, setBikes] = useState<{id: string, name: string, isDefault: boolean}[]>([]);
 
+  // Modal state for adding/editing rider or bike
+  const [editingEntity, setEditingEntity] = useState<{
+    type: 'rider' | 'bike';
+    mode: 'add' | 'edit';
+    id: string;
+    name: string;
+    isDefault: boolean;
+  } | null>(null);
+
   useEffect(() => {
     fetch(`${API_BASE}/config`)
       .then(r => {
@@ -87,33 +96,88 @@ export default function ConfigPanel({
   };
 
   const handleAddRider = () => {
-    const name = prompt("Enter new Rider name:");
-    if (name && name.trim()) {
-      const newRider = { id: Date.now().toString(), name: name.trim(), isDefault: riders.length === 0 };
-      saveConfig([...riders, newRider], bikes);
-    }
+    setEditingEntity({
+      type: 'rider',
+      mode: 'add',
+      id: Date.now().toString(),
+      name: '',
+      isDefault: riders.length === 0,
+    });
   };
 
-  const handleRenameRider = (rider: { id: string; name: string; isDefault: boolean }) => {
-    const newName = prompt("Enter new name for this rider:", rider.name);
-    if (newName && newName.trim() !== "" && newName.trim() !== rider.name) {
-      saveConfig(riders.map(r => (r.id === rider.id ? { ...r, name: newName.trim() } : r)), bikes);
-    }
+  const handleEditRider = (rider: { id: string; name: string; isDefault: boolean }) => {
+    setEditingEntity({
+      type: 'rider',
+      mode: 'edit',
+      id: rider.id,
+      name: rider.name,
+      isDefault: !!rider.isDefault,
+    });
   };
 
   const handleAddBike = () => {
-    const name = prompt("Enter new Bike name:");
-    if (name && name.trim()) {
-      const newBike = { id: Date.now().toString(), name: name.trim(), isDefault: bikes.length === 0 };
-      saveConfig(riders, [...bikes, newBike]);
-    }
+    setEditingEntity({
+      type: 'bike',
+      mode: 'add',
+      id: Date.now().toString(),
+      name: '',
+      isDefault: bikes.length === 0,
+    });
   };
 
-  const handleRenameBike = (bike: { id: string; name: string; isDefault: boolean }) => {
-    const newName = prompt("Enter new name for this bike:", bike.name);
-    if (newName && newName.trim() !== "" && newName.trim() !== bike.name) {
-      saveConfig(riders, bikes.map(b => (b.id === bike.id ? { ...b, name: newName.trim() } : b)));
+  const handleEditBike = (bike: { id: string; name: string; isDefault: boolean }) => {
+    setEditingEntity({
+      type: 'bike',
+      mode: 'edit',
+      id: bike.id,
+      name: bike.name,
+      isDefault: !!bike.isDefault,
+    });
+  };
+
+  const handleSaveEditingEntity = () => {
+    if (!editingEntity) return;
+    const trimmedName = editingEntity.name.trim();
+    if (!trimmedName) {
+      alert(`Please enter a valid ${editingEntity.type} name.`);
+      return;
     }
+
+    if (editingEntity.type === 'rider') {
+      let updatedRiders: { id: string; name: string; isDefault: boolean }[];
+      if (editingEntity.mode === 'add') {
+        const newItem = { id: editingEntity.id, name: trimmedName, isDefault: editingEntity.isDefault };
+        updatedRiders = editingEntity.isDefault
+          ? [...riders.map(r => ({ ...r, isDefault: false })), newItem]
+          : [...riders, newItem];
+      } else {
+        updatedRiders = riders.map(r => {
+          if (r.id === editingEntity.id) {
+            return { ...r, name: trimmedName, isDefault: editingEntity.isDefault };
+          }
+          return editingEntity.isDefault ? { ...r, isDefault: false } : r;
+        });
+      }
+      saveConfig(updatedRiders, bikes);
+    } else {
+      let updatedBikes: { id: string; name: string; isDefault: boolean }[];
+      if (editingEntity.mode === 'add') {
+        const newItem = { id: editingEntity.id, name: trimmedName, isDefault: editingEntity.isDefault };
+        updatedBikes = editingEntity.isDefault
+          ? [...bikes.map(b => ({ ...b, isDefault: false })), newItem]
+          : [...bikes, newItem];
+      } else {
+        updatedBikes = bikes.map(b => {
+          if (b.id === editingEntity.id) {
+            return { ...b, name: trimmedName, isDefault: editingEntity.isDefault };
+          }
+          return editingEntity.isDefault ? { ...b, isDefault: false } : b;
+        });
+      }
+      saveConfig(riders, updatedBikes);
+    }
+
+    setEditingEntity(null);
   };
 
   const setDefaultRider = (id: string) => {
@@ -330,13 +394,18 @@ export default function ConfigPanel({
                     </button>
                     <div>
                       <span className="font-medium text-white">{rider.name}</span>
+                      {rider.isDefault && (
+                        <span className="ml-2 px-1.5 py-0.5 text-[10px] font-bold bg-emerald-500/20 text-emerald-400 border border-emerald-500/30 rounded uppercase">
+                          Default
+                        </span>
+                      )}
                       <span className="ml-2 text-[10px] font-mono text-neutral-500">ID: {rider.id}</span>
                     </div>
                   </div>
                   <div className="flex items-center gap-1">
                     <button 
-                      onClick={() => handleRenameRider(rider)} 
-                      title="Rename Rider (propagates to sessions)"
+                      onClick={() => handleEditRider(rider)} 
+                      title="Edit Rider (name & default status)"
                       className="p-2 text-neutral-400 hover:text-white transition-colors rounded hover:bg-neutral-700"
                     >
                       <Edit2 className="w-4 h-4" />
@@ -371,13 +440,18 @@ export default function ConfigPanel({
                     </button>
                     <div>
                       <span className="font-medium text-white">{bike.name}</span>
+                      {bike.isDefault && (
+                        <span className="ml-2 px-1.5 py-0.5 text-[10px] font-bold bg-emerald-500/20 text-emerald-400 border border-emerald-500/30 rounded uppercase">
+                          Default
+                        </span>
+                      )}
                       <span className="ml-2 text-[10px] font-mono text-neutral-500">ID: {bike.id}</span>
                     </div>
                   </div>
                   <div className="flex items-center gap-1">
                     <button 
-                      onClick={() => handleRenameBike(bike)} 
-                      title="Rename Bike (propagates to sessions and reference lines)"
+                      onClick={() => handleEditBike(bike)} 
+                      title="Edit Bike (name & default status)"
                       className="p-2 text-neutral-400 hover:text-white transition-colors rounded hover:bg-neutral-700"
                     >
                       <Edit2 className="w-4 h-4" />
@@ -699,6 +773,83 @@ export default function ConfigPanel({
           })()}
         </div>
       </div>
+
+      {/* Add / Edit Rider or Bike Modal */}
+      {editingEntity && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4">
+          <div className="bg-neutral-900 border border-neutral-700 rounded-xl shadow-2xl w-full max-w-sm overflow-hidden flex flex-col">
+            <div className="flex items-center justify-between p-4 border-b border-neutral-800 bg-neutral-950">
+              <h2 className="text-lg font-bold text-white">
+                {editingEntity.mode === 'add' ? 'Add' : 'Edit'} {editingEntity.type === 'rider' ? 'Rider' : 'Bike'}
+              </h2>
+              <button
+                onClick={() => setEditingEntity(null)}
+                className="text-neutral-400 hover:text-white transition-colors"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="p-4 space-y-4">
+              <div>
+                <label className="block text-xs font-medium text-neutral-400 mb-1">
+                  {editingEntity.type === 'rider' ? 'Rider Name' : 'Bike Name'}
+                </label>
+                <input
+                  type="text"
+                  autoFocus
+                  value={editingEntity.name}
+                  onChange={(e) => setEditingEntity({ ...editingEntity, name: e.target.value })}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') handleSaveEditingEntity();
+                    if (e.key === 'Escape') setEditingEntity(null);
+                  }}
+                  placeholder={editingEntity.type === 'rider' ? 'e.g., Art' : 'e.g., Yamaha R9'}
+                  className="w-full bg-neutral-800 border border-neutral-700 rounded px-3 py-2 text-white text-sm focus:outline-none focus:border-emerald-500"
+                />
+                {editingEntity.mode === 'edit' && (
+                  <p className="text-[11px] text-neutral-500 mt-1">
+                    ID: <span className="font-mono">{editingEntity.id}</span> — name changes propagate automatically to all linked sessions{editingEntity.type === 'bike' ? ' and track reference lines' : ''}.
+                  </p>
+                )}
+              </div>
+
+              <label className="flex items-center justify-between p-3 bg-neutral-800/60 border border-neutral-700/70 rounded-lg cursor-pointer hover:border-neutral-600 transition-colors select-none">
+                <div>
+                  <span className="text-sm font-medium text-white block">
+                    Set as Default {editingEntity.type === 'rider' ? 'Rider' : 'Bike'}
+                  </span>
+                  <span className="text-xs text-neutral-400">
+                    Automatically assigned to newly uploaded track sessions
+                  </span>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={editingEntity.isDefault}
+                  onChange={(e) => setEditingEntity({ ...editingEntity, isDefault: e.target.checked })}
+                  className="w-4 h-4 rounded bg-neutral-900 border-neutral-600 text-emerald-500 focus:ring-emerald-500 cursor-pointer"
+                />
+              </label>
+            </div>
+
+            <div className="p-4 border-t border-neutral-800 bg-neutral-950 flex justify-end gap-2">
+              <button
+                onClick={() => setEditingEntity(null)}
+                className="px-4 py-2 text-sm font-medium text-neutral-300 bg-neutral-800 hover:bg-neutral-700 rounded transition-colors"
+              >
+                Cancel
+              </button>
+              <button
+                onClick={handleSaveEditingEntity}
+                className="px-4 py-2 text-sm font-medium text-white bg-emerald-600 hover:bg-emerald-500 rounded transition-colors flex items-center gap-2"
+              >
+                <Save className="w-4 h-4" />
+                Save
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

@@ -12,7 +12,6 @@ export interface TurnMetric {
   
   // Speeds
   entrySpeedKmH: number;
-  midpointSpeedKmH: number;   // Speed at midpoint along turn path
   minSpeedKmH: number;      // Lowest cornering speed
   exitSpeedKmH: number;
   turnPoints?: TrackPoint[];
@@ -127,42 +126,12 @@ export function analyzeLapTurns(
 
     const durationMs = Math.max(0, exitTime.getTime() - entryTime.getTime());
 
-    // Calculate midpoint speed along the turn trajectory
-    let midpointSpeedKmH = minSpeed;
-    if (turnPoints.length > 2) {
-      let totalDist = 0;
-      const dists = [0];
-      for (let j = 1; j < turnPoints.length; j++) {
-        const d = turf.distance(
-          turf.point([turnPoints[j - 1].lng, turnPoints[j - 1].lat]),
-          turf.point([turnPoints[j].lng, turnPoints[j].lat]),
-          { units: 'meters' }
-        );
-        totalDist += d;
-        dists.push(totalDist);
-      }
-      const halfDist = totalDist / 2;
-      let closestIdx = 0;
-      let minDiff = Infinity;
-      for (let j = 0; j < dists.length; j++) {
-        const diff = Math.abs(dists[j] - halfDist);
-        if (diff < minDiff) {
-          minDiff = diff;
-          closestIdx = j;
-        }
-      }
-      midpointSpeedKmH = turnPoints[closestIdx].speedKmH;
-    } else if (turnPoints.length > 0) {
-      midpointSpeedKmH = turnPoints[Math.floor(turnPoints.length / 2)].speedKmH;
-    }
-
     const metric: TurnMetric = {
       turnId: turn.id,
       turnNumber: turn.turnNumber,
       name: turn.name,
       direction: turn.direction,
       entrySpeedKmH,
-      midpointSpeedKmH,
       minSpeedKmH: minSpeed,
       exitSpeedKmH,
       entryTime,

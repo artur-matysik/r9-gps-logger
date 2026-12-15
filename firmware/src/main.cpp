@@ -14,6 +14,8 @@
 #include <WiFiClientSecure.h>
 #include <esp_now.h>
 #include <esp_wifi.h>
+#include <vector>
+#include <algorithm>
 
 #include "config.h"
 #include "telemetry_packet.h"
@@ -178,7 +180,9 @@ float currentMockDelta = 0.0f;
 String radioStatusStr = "Radio: OFF";
 
 unsigned long lastDebugTime = 0;
+bool sdMounted = false;
 bool isLogging = false;
+bool sessionHadValidFix = false;
 int currentGpsRate = 10; // Overridden by config
 File logFile;
 String currentFileName = "";
@@ -206,6 +210,7 @@ unsigned long debounceDelay = 50;
 // LED Blinking state
 unsigned long lastBlinkTime = 0;
 bool blinkState = false;
+bool ledNeedsRefresh = false;
 
 // ---------------------------------------------------------
 // Helper: Set NeoPixel Color
@@ -218,6 +223,35 @@ void setNeoPixel(uint8_t r, uint8_t g, uint8_t b) {
   }
   pixels.setPixelColor(0, pixels.Color(r, g, b));
   pixels.show();
+}
+
+void delayWithGps(unsigned long ms) {
+  unsigned long start = millis();
+  while (millis() - start < ms) {
+    pumpGps();
+    delay(5);
+  }
+}
+
+void blinkLed(uint8_t r, uint8_t g, uint8_t b, int count, unsigned long onMs, unsigned long offMs) {
+  for (int i = 0; i < count; i++) {
+    setNeoPixel(r, g, b);
+    delayWithGps(onMs);
+    setNeoPixel(0, 0, 0);
+    delayWithGps(offMs);
+  }
+  ledNeedsRefresh = true;
+}
+
+void blinkLedAlt(uint8_t r1, uint8_t g1, uint8_t b1, uint8_t r2, uint8_t g2, uint8_t b2, int count, unsigned long stepMs) {
+  for (int i = 0; i < count; i++) {
+    setNeoPixel(r1, g1, b1);
+    delayWithGps(stepMs);
+    setNeoPixel(r2, g2, b2);
+    delayWithGps(stepMs);
+  }
+  setNeoPixel(0, 0, 0);
+  ledNeedsRefresh = true;
 }
 
 // ---------------------------------------------------------
@@ -309,6 +343,12 @@ bool uploadSingleFile(String filename) {
       if (progress - lastProgress >= 10 || progress == 100) {
         lastProgress = progress;
         updateOLEDSyncProgress(filename, progress);
+        // Alternate Purple <-> Cyan every 10% so active data transfer is visible without OLED
+        if ((progress / 10) % 2 == 0) {
+          setNeoPixel(255, 0, 255); // Purple
+        } else {
+          setNeoPixel(0, 255, 255); // Cyan
+        }
       }
     }
   }
@@ -481,6 +521,7 @@ void setRadioMode(RadioMode mode) {
       for (int i = 0; i < 2; i++) { setNeoPixel(0, 0, 255); delay(80); setNeoPixel(0, 0, 0); delay(80); }
       break;
   }
+  ledNeedsRefresh = true;
 }
 
 void cycleRadioMode() {
@@ -596,9 +637,11 @@ void syncAllLogs(bool isWarmReboot) {
   WiFi.begin(HOTSPOT_SSID, HOTSPOT_PASSWORD);
   
   unsigned long startAttempt = millis();
+  bool wifiBlink = false;
   while (WiFi.status() != WL_CONNECTED && millis() - startAttempt < 15000) {
-    pumpGps();
-    delay(250);
+    wifiBlink = !wifiBlink;
+    setNeoPixel(wifiBlink ? 255 : 0, 0, wifiBlink ? 255 : 0); // Fast Purple blink = Connecting to Hotspot
+    delayWithGps(150);
     Serial.print(".");
   }
   Serial.println();
@@ -608,8 +651,9 @@ void syncAllLogs(bool isWarmReboot) {
     updateOLED("SYNC: WiFi Failed");
     Serial.println(F("Not connected to Hotspot. Skipping SYNC."));
     
-    for(int i=0; i<3; i++){ setNeoPixel(255, 255, 0); delay(200); setNeoPixel(0, 0, 0); delay(200); }
-    delay(1500);
+    // 4x fast Yellow = Wi-Fi Hotspot connection failed
+    blinkLed(255, 200, 0, 4, 150, 150);
+    delayWithGps(800);
     
     WiFi.disconnect(true, true);
     WiFi.mode(WIFI_OFF);
@@ -631,24 +675,41 @@ void syncAllLogs(bool isWarmReboot) {
   updateOLED("SYNC: Connected!");
   setNeoPixel(255, 0, 255);
 
-  // First Pass: Count the total number of files to sync
+  // Single Pass: Collect all unsynced log files (ignoring _SYNCED and _NOFIX)
   updateOLED("SYNC: Scanning...");
-  int totalToSync = 0;
-  File countRoot = SD.open("/");
-  File countFile = countRoot.openNextFile();
-  while (countFile) {
+  std::vector<String> filesToSync;
+  File scanRoot = SD.open("/");
+  File scanFile = scanRoot.openNextFile();
+  while (scanFile) {
     pumpGps();
-    if (!countFile.isDirectory()) {
-      String fname = String(countFile.name());
+    if (!scanFile.isDirectory()) {
+      String fname = String(scanFile.name());
       if (!fname.startsWith("/")) fname = "/" + fname;
-      if (fname.startsWith("/log_") && fname.indexOf("_SYNCED") == -1) {
-        totalToSync++;
+      if (fname.startsWith("/log_") && fname.indexOf("_SYNCED") == -1 && fname.indexOf("_NOFIX") == -1) {
+        filesToSync.push_back(fname);
       }
     }
-    countFile.close();
-    countFile = countRoot.openNextFile();
+    scanFile.close();
+    scanFile = scanRoot.openNextFile();
   }
-  countRoot.close();
+  scanRoot.close();
+
+  // Sort newest-first: timestamped /log_YYYYMMDD_... files first (descending), then fallback /log_N... files (descending)
+  auto isTimestampedLog = [](const String& name) -> bool {
+    if (name.length() < 14) return false;
+    for (int i = 5; i < 13; i++) {
+      if (!isDigit(name[i])) return false;
+    }
+    return name[13] == '_';
+  };
+  std::sort(filesToSync.begin(), filesToSync.end(), [&](const String& a, const String& b) {
+    bool aTs = isTimestampedLog(a);
+    bool bTs = isTimestampedLog(b);
+    if (aTs != bTs) return aTs; // Timestamped logs always sync before fallback counter logs
+    return a > b; // Descending (most recent first)
+  });
+
+  int totalToSync = (int)filesToSync.size();
 
   if (totalToSync == 0) {
     setPersistentStatus("Sync: No new files");
@@ -657,75 +718,61 @@ void syncAllLogs(bool isWarmReboot) {
     if (appConfig.telegram_send_message && appConfig.telegram_send_if_empty) {
       sendTelegramMessage("No new sessions to sync.");
     }
-    for(int i=0; i<3; i++){ setNeoPixel(0, 255, 0); delay(200); setNeoPixel(0, 0, 0); delay(200); }
-    delay(1000);
+    // 2x slow Cyan/Teal = Connected OK, no new files to sync
+    blinkLed(0, 255, 180, 2, 250, 200);
+    delayWithGps(500);
   } else {
-    // Second Pass: Actually upload them
+    int attemptedCount = 0;
     int syncedCount = 0;
     bool anyFailed = false;
-    File root = SD.open("/");
-    File file = root.openNextFile();
-    
-    while (file) {
+
+    for (const String& fname : filesToSync) {
       pumpGps();
-      if (file.isDirectory()) {
-        file.close();
-        file = root.openNextFile();
-        continue;
+      attemptedCount++;
+      String msg = "Syncing: " + String(attemptedCount) + "/" + String(totalToSync);
+      updateOLED(msg);
+
+      bool success = true;
+      if (appConfig.telegram_send_log) {
+        success = uploadSingleFile(fname);
+      } else {
+        Serial.println("Skipping upload due to config, just renaming: " + fname);
       }
-      String fname = String(file.name());
-      if (!fname.startsWith("/")) fname = "/" + fname;
-      file.close(); // Close the handle immediately so we can rename the file later!
-      
-      // Check if it's a log file and NOT already synced
-      if (fname.startsWith("/log_") && fname.indexOf("_SYNCED") == -1) {
+
+      if (success) {
         syncedCount++;
-        String msg = "Syncing: " + String(syncedCount) + "/" + String(totalToSync);
-        updateOLED(msg);
-        
-        bool success = true;
-        if (appConfig.telegram_send_log) {
-          success = uploadSingleFile(fname);
+        String newName = fname;
+        newName.replace(".txt", "_SYNCED.txt");
+        if (SD.rename(fname, newName)) {
+          Serial.println("Success! Renamed to: " + newName);
+          // 2x fast Green = Single file uploaded OK
+          blinkLed(0, 255, 0, 2, 100, 100);
         } else {
-          Serial.println("Skipping upload due to config, just renaming: " + fname);
+          Serial.println("Error: Failed to rename file: " + fname);
         }
-        
-        if (success) {
-          String newName = fname;
-          newName.replace(".txt", "_SYNCED.txt");
-          if (SD.rename(fname, newName)) {
-            Serial.println("Success! Renamed to: " + newName);
-            // 3 Quick flashes Green
-            for(int i=0; i<3; i++){ setNeoPixel(0, 255, 0); delay(100); setNeoPixel(0, 0, 0); delay(100); }
-          } else {
-            Serial.println("Error: Failed to rename file: " + fname);
-          }
-        } else {
-          Serial.println("Upload failed for: " + fname);
-          anyFailed = true;
-          // 3 Quick flashes Red
-          for(int i=0; i<3; i++){ setNeoPixel(255, 0, 0); delay(100); setNeoPixel(0, 0, 0); delay(100); }
-          setPersistentStatus("Sync Failed (API)");
-        }
-        if (syncedCount >= totalToSync) {
-          break; // Don't waste time scanning the rest of the SD card!
-        }
+      } else {
+        Serial.println("Upload failed for: " + fname);
+        anyFailed = true;
+        // 3x fast Red = Single file failed
+        blinkLed(255, 0, 0, 3, 100, 100);
+        setPersistentStatus("Sync Failed (" + String(syncedCount) + "/" + String(totalToSync) + ")");
       }
-      file = root.openNextFile();
     }
-    root.close();
-    
+
     if (!anyFailed) {
       setPersistentStatus("Sync OK (" + String(syncedCount) + "/" + String(totalToSync) + ")");
       updateOLED("SYNC: Finished!");
       if (appConfig.telegram_send_message) {
         sendTelegramMessage("Successfully synced " + String(syncedCount) + " session(s).");
       }
-      delay(800);
+      // 3x long bright Green = Entire sync completed successfully
+      blinkLed(0, 255, 0, 3, 250, 150);
     } else {
       if (appConfig.telegram_send_message) {
         sendTelegramMessage("Sync finished with errors: synced " + String(syncedCount) + "/" + String(totalToSync) + " session(s).");
       }
+      // 3x alternating Red <-> Purple = Sync finished with errors
+      blinkLedAlt(255, 0, 0, 255, 0, 255, 3, 200);
     }
   }
   
@@ -750,11 +797,42 @@ void syncAllLogs(bool isWarmReboot) {
 // ---------------------------------------------------------
 // Logging Control
 // ---------------------------------------------------------
+bool mountSD() {
+  const uint32_t freqs[] = {40000000, 20000000, 4000000};
+  for (uint32_t freq : freqs) {
+    SD.end();
+    if (SD.begin(5, SPI, freq)) {
+      sdMounted = true;
+      Serial.printf("SD mounted successfully at %lu MHz\n", (unsigned long)(freq / 1000000));
+      return true;
+    }
+    Serial.printf("SD mount failed at %lu MHz, retrying lower speed...\n", (unsigned long)(freq / 1000000));
+  }
+  sdMounted = false;
+  Serial.println(F("ERROR: Failed to mount SD card at all SPI frequencies!"));
+  return false;
+}
+
 void startLogging() {
   if (isLogging) return;
+
+  if (!sdMounted) {
+    Serial.println(F("SD not mounted, attempting remount before logging..."));
+    if (!mountSD()) {
+      setPersistentStatus("ERR: No SD Card!");
+      // 4x fast Red = SD error
+      blinkLed(255, 0, 0, 4, 80, 80);
+      return;
+    }
+  }
   
   // Generate filename based on GPS time or a simple counter if invalid
-  if (gps.date.isValid() && gps.time.isValid()) {
+  bool hasValidDate = gps.date.isValid() && gps.time.isValid() &&
+                      gps.date.year() >= 2024 &&
+                      gps.date.month() >= 1 && gps.date.month() <= 12 &&
+                      gps.date.day() >= 1 && gps.date.day() <= 31;
+  bool usedDateName = false;
+  if (hasValidDate) {
     struct tm t = {0};
     t.tm_year = gps.date.year() - 1900;
     t.tm_mon = gps.date.month() - 1;
@@ -763,14 +841,20 @@ void startLogging() {
     t.tm_min = gps.time.minute();
     t.tm_sec = gps.time.second();
     time_t epoch = mktime(&t);
-    epoch += (time_t)(appConfig.timezone_offset * 3600.0);
-    struct tm *loc = gmtime(&epoch);
-    char filename[32];
-    snprintf(filename, sizeof(filename), "/log_%04d%02d%02d_%02d%02d%02d.txt",
-             loc->tm_year + 1900, loc->tm_mon + 1, loc->tm_mday,
-             loc->tm_hour, loc->tm_min, loc->tm_sec);
-    currentFileName = String(filename);
-  } else {
+    if (epoch != (time_t)-1) {
+      epoch += (time_t)(appConfig.timezone_offset * 3600.0);
+      struct tm *loc = gmtime(&epoch);
+      if (loc != nullptr) {
+        char filename[32];
+        snprintf(filename, sizeof(filename), "/log_%04d%02d%02d_%02d%02d%02d.txt",
+                 loc->tm_year + 1900, loc->tm_mon + 1, loc->tm_mday,
+                 loc->tm_hour, loc->tm_min, loc->tm_sec);
+        currentFileName = String(filename);
+        usedDateName = true;
+      }
+    }
+  }
+  if (!usedDateName) {
     // Fallback: find next available counter
     int counter = 1;
     do {
@@ -779,16 +863,23 @@ void startLogging() {
     } while (SD.exists(currentFileName) && counter < 1000);
   }
 
-  logFile = SD.open(currentFileName, "a");
+  logFile = SD.open(currentFileName, FILE_APPEND);
   if (!logFile) {
-    Serial.println(F("Failed to open file for appending"));
+    Serial.printf("Failed to open %s for appending\n", currentFileName.c_str());
+    setPersistentStatus("ERR: SD Open Fail");
+    // 4x fast Red = SD open error
+    blinkLed(255, 0, 0, 4, 80, 80);
     return;
   }
   
+  setPersistentStatus("");
   logStartTime = millis();
+  sessionHadValidFix = gps.location.isValid();
   isLogging = true;
   Serial.print(F("Started logging to "));
   Serial.println(currentFileName);
+  // 3x fast Red = Recording STARTED confirmation
+  blinkLed(255, 0, 0, 3, 90, 70);
 }
 
 void stopLogging() {
@@ -800,7 +891,8 @@ void stopLogging() {
   
   unsigned long duration = (millis() - logStartTime) / 1000;
   String newFileName = currentFileName;
-  newFileName.replace(".txt", "_D" + String(duration) + ".txt");
+  String suffix = "_D" + String(duration) + (sessionHadValidFix ? ".txt" : "_NOFIX.txt");
+  newFileName.replace(".txt", suffix);
   
   if (SD.rename(currentFileName, newFileName)) {
       Serial.print(F("Renamed log to include duration: "));
@@ -810,7 +902,16 @@ void stopLogging() {
       Serial.println(F("Failed to rename file for duration."));
   }
 
-  Serial.println(F("Stopped logging. (Press SYNC button to upload)"));
+  if (!sessionHadValidFix) {
+    setPersistentStatus("Log saved (No GPS fix)");
+    Serial.println(F("Stopped logging (no GPS fix acquired; tagged _NOFIX and excluded from auto-sync)."));
+    // 3x Orange/Yellow = Stopped, saved with NO GPS fix
+    blinkLed(255, 160, 0, 3, 200, 120);
+  } else {
+    Serial.println(F("Stopped logging. (Press SYNC button to upload)"));
+    // 2x long Green = Stopped & saved cleanly with valid GPS fix
+    blinkLed(0, 255, 0, 2, 280, 150);
+  }
 }
 
 // ---------------------------------------------------------
@@ -1119,11 +1220,10 @@ void setup() {
   esp_reset_reason_t rstReason = esp_reset_reason();
   Serial.printf("Reset reason: %d [%s]\n", (int)rstReason, getResetReasonStr(rstReason));
 
-  // Initialize SD with 40MHz SPI (default is 4MHz) for maximum read speed
-  if (!SD.begin(5, SPI, 40000000)) {
-    Serial.println(F("An Error has occurred while mounting SD"));
+  // Initialize SD with automatic SPI speed fallback (40MHz -> 20MHz -> 4MHz)
+  if (!mountSD()) {
+    setPersistentStatus("ERR: No SD Card!");
   } else {
-    Serial.println(F("SD mounted successfully"));
     loadConfig();
     currentGpsRate = appConfig.log_frequency_hz;
   }
@@ -1314,6 +1414,10 @@ void loop() {
         Serial.print(F("GPS Rate toggled to: "));
         Serial.print(currentGpsRate);
         Serial.println(F(" Hz"));
+
+        // White blinks = GPS rate tier (1x = 1Hz, 2x = 5Hz, 3x = 10Hz)
+        int rateBlinks = (currentGpsRate == 1) ? 1 : (currentGpsRate == 5 ? 2 : 3);
+        blinkLed(255, 255, 255, rateBlinks, 140, 140);
         
         // Force OLED update on rate change
         lastDebugTime = 0; 
@@ -1349,8 +1453,8 @@ void loop() {
           }
         } else {
           Serial.println(F("Cannot sync while logging. Stop logging first."));
-          // Flash Yellow once
-          setNeoPixel(255, 255, 0); delay(200); setNeoPixel(0, 0, 0);
+          // 3x fast Red <-> Yellow = Sync refused while logging
+          blinkLedAlt(255, 0, 0, 255, 200, 0, 3, 120);
         }
       }
     }
@@ -1402,6 +1506,9 @@ void loop() {
     for (size_t i = 0; i < bytesRead; i++) {
       gps.encode(buf[i]);
     }
+    if (isLogging && !sessionHadValidFix && gps.location.isValid()) {
+      sessionHadValidFix = true;
+    }
   }
 
   // Flush incoming BT to prevent accidental reconfiguration
@@ -1411,29 +1518,53 @@ void loop() {
     }
   }
 
-  // 3. Update LED Status Indicator
+  // 3. Update LED Status Indicator (designed for full blind operation without OLED)
   if (isLogging) {
-    // Red (Blinking)
-    if (millis() - lastBlinkTime > 500) {
-      blinkState = !blinkState;
-      if (blinkState) setNeoPixel(255, 0, 0);
-      else setNeoPixel(0, 0, 0);
-      lastBlinkTime = millis();
+    if (gps.location.isValid()) {
+      // Recording with valid GPS lock: Red heartbeat (700ms ON / 300ms OFF)
+      unsigned long interval = blinkState ? 700 : 300;
+      if (millis() - lastBlinkTime > interval) {
+        blinkState = !blinkState;
+        if (blinkState) setNeoPixel(255, 0, 0);
+        else setNeoPixel(0, 0, 0);
+        lastBlinkTime = millis();
+      }
+    } else {
+      // Recording WITHOUT GPS lock: Alternating Red <-> Yellow (300ms each)
+      if (millis() - lastBlinkTime > 300) {
+        blinkState = !blinkState;
+        if (blinkState) setNeoPixel(255, 0, 0);
+        else setNeoPixel(255, 180, 0);
+        lastBlinkTime = millis();
+      }
     }
   } else {
     // Standby
     static bool solidGreenSet = false;
-    if (gps.location.isValid()) {
+    if (ledNeedsRefresh) {
+      solidGreenSet = false;
+      ledNeedsRefresh = false;
+    }
+    if (!sdMounted) {
+      solidGreenSet = false;
+      // No SD card warning: Double-Red pulse every ~1s
+      unsigned long phase = millis() % 1100;
+      bool on = (phase < 120) || (phase >= 240 && phase < 360);
+      if (on != blinkState) {
+        blinkState = on;
+        setNeoPixel(on ? 255 : 0, 0, 0);
+      }
+    } else if (gps.location.isValid()) {
       if (!solidGreenSet) {
         setNeoPixel(0, 255, 0);
         solidGreenSet = true;
       }
     } else {
       solidGreenSet = false;
-      // Yellow (Blinking)
+      // Yellow (Blinking 500ms) = Waiting for GPS lock
       if (millis() - lastBlinkTime > 500) {
         blinkState = !blinkState;
-        if (blinkState) setNeoPixel(255, 255, 0);
+        if (blinkState) setNeoPixel(255, 180, 0);
         else setNeoPixel(0, 0, 0);
         lastBlinkTime = millis();
       }

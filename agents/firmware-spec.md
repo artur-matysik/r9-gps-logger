@@ -55,9 +55,9 @@ Buttons map dynamic software functions to physical pins using `INPUT_PULLUP`. Th
 ### Button Functions
 * **START_STOP:** 
   * Toggles SD card logging. 
-  * If GPS lacks a valid date/time, it generates `/log_1.txt` (incrementing counter).
+  * If GPS lacks a valid date/time (`year >= 2024`, valid month/day), it generates `/log_1.txt` (incrementing counter).
   * If valid, it converts GPS UTC to local time (via `timezone_offset`) and generates `/log_YYYYMMDD_HHMMSS.txt`.
-  * When stopping, it calculates total duration and renames the file to append it (e.g., `/log_YYYYMMDD_HHMMSS_D60.txt`).
+  * Tracks `sessionHadValidFix` during the entire session. When stopping, it calculates total duration and renames the file to append `_D<seconds>.txt` (e.g., `/log_YYYYMMDD_HHMMSS_D60.txt`), or `_D<seconds>_NOFIX.txt` if no valid GPS fix was ever acquired during the session. `_NOFIX` files remain on the SD card for inspection but are skipped by automatic sync.
 * **WIFI / RADIO:**
   * Cycles Radio Modes sequentially: `RADIO_OFF` $\rightarrow$ `RADIO_AP` $\rightarrow$ `RADIO_MOCK_ESP_NOW` $\rightarrow$ `RADIO_BT` $\rightarrow$ `RADIO_OFF`.
   * Defaults to Button 2 (GPIO 27).
@@ -72,19 +72,39 @@ Buttons map dynamic software functions to physical pins using `INPUT_PULLUP`. Th
 
 ---
 
-## 4. Visual Feedback (WS2812 NeoPixel)
+## 4. Visual Feedback (WS2812 NeoPixel — Blind Operation Guide)
+### Continuous Background States
 * **Solid Blue:** Booting / Setup.
-* **Blinking Yellow:** GPS is active but has NO satellite lock.
-* **Solid Green:** GPS has a valid lock.
-* **Blinking Red:** Actively writing a log session to the SD card.
-* **Solid Purple/Pink:** Sync process is active (connected to WiFi Hotspot).
+* **Double-Red Pulse (every ~1s):** SD Card missing or failed to mount (`ERR: No SD Card!`).
+* **Blinking Yellow (500ms):** Standby — GPS active, waiting for satellite lock.
+* **Solid Green:** Standby — GPS has a valid lock, SD card mounted, ready to record.
+* **Red Heartbeat (700ms ON / 300ms OFF):** Actively **RECORDING** with a valid GPS fix.
+* **Alternating Red ↔ Yellow (300ms):** Actively **RECORDING** without a GPS fix.
+
+### Recording Confirmations
+* **3x Fast Red:** Recording **STARTED** confirmation.
+* **2x Long Green:** Recording **STOPPED** and saved cleanly with valid GPS fix.
+* **3x Orange/Yellow:** Recording **STOPPED**, saved as `_NOFIX.txt` (no GPS fix acquired).
+* **4x Fast Red:** Start failed (SD card missing or file open error).
+
+### Sync Sequence Confirmations
+* **Fast Blinking Purple (150ms):** Connecting to Wi-Fi Hotspot.
+* **Solid Purple:** Connected to Hotspot, scanning SD card.
+* **Alternating Purple ↔ Cyan (per 10%):** Actively transferring file over Wi-Fi.
+* **2x Fast Green:** Single file upload succeeded.
+* **3x Fast Red:** Single file upload failed.
+* **3x Long Bright Green:** Entire sync completed — all files uploaded OK.
+* **2x Slow Cyan/Teal:** Connected OK — no new files to sync.
+* **3x Alternating Red ↔ Purple:** Sync finished with one or more file errors.
+* **4x Fast Yellow:** Sync aborted (failed to connect to Wi-Fi Hotspot).
+* **3x Fast Red ↔ Yellow:** Sync refused (stop logging first).
+
+### Rate & Radio Confirmations
+* **1x / 2x / 3x White Blinks:** GPS rate changed to **1 Hz** / **5 Hz** / **10 Hz**.
 * **2x Cyan Blinks:** Switched to Wi-Fi AP Mode (`Radio: AP (Web)`).
 * **2x White Blinks:** Switched to ESP-NOW Cockpit Telemetry (`Radio: MOCK SEND`).
 * **2x Blue Blinks:** Switched to Bluetooth Classic (`Radio: BT (Chrono)`).
-* **2x Yellow/Orange Blinks:** Radios turned OFF (`Radio: OFF`).
-* **3x Green Blinks:** File upload succeeded.
-* **3x Red Blinks:** File upload failed.
-* **3x Yellow Blinks:** Sync aborted (Failed to connect to Hotspot).
+* **2x Orange Blinks:** Radios turned OFF (`Radio: OFF`).
 
 ---
 
@@ -97,16 +117,17 @@ Uploading large 2MB+ text logs directly from the ESP32 to remote servers over ce
    - **Branch B (BT was active):** Sets `bootIntoSync = true` in RTC memory and performs a warm reboot (`ESP.restart()`). On reboot, `setup()` runs `syncAllLogs(true)` before Bluetooth silicon is initialized, ensuring 100% unimpeded radio access, and reboots back to normal mode once done.
 2. **Wi-Fi Radio Transition:**
    - Swaps to `WIFI_STA` and connects to Hotspot (`HOTSPOT_SSID`) at standard Wi-Fi TX power.
-3. **Scan & Stream Upload to Android Relay:**
-   - Searches SD card root for `/log_*.txt` ignoring `_SYNCED`.
+3. **Scan & Stream Upload to Android Relay (Newest-First):**
+   - Searches SD card root for `/log_*.txt` ignoring `_SYNCED` and `_NOFIX`.
+   - Sorts matching files **newest-first** (timestamped `/log_YYYYMMDD_...` descending first, followed by fallback `/log_N...` descending) so the most recent session always uploads first.
    - Connects to Android Relay at `http://<gatewayIP>:8000/api/sessions/upload-raw?filename=...` using raw `WiFiClient` with `setNoDelay(true)` and modem sleep disabled (`WiFi.setSleep(false)`).
    - Reads SD card with 40MHz SPI bus and 32KB buffer (`f.setBufferSize(32768)`).
    - Streams file in **8192-byte chunks** matching Android Relay NanoHTTPD's exact read buffer, eliminating TCP packet fragmentation.
    - Pushes GPS characters continuously (`pumpGps()`) during socket writes to maintain satellite lock.
    - Updates OLED progress bar dynamically every 10% during transmission.
-   - Measures and logs pure Wi-Fi transfer speed separately from the Android Relay / Homelab acknowledgment wait time.
-   - Android Relay receives the file locally (returning `200 OK` in <40ms when local ingestion succeeds).
-   - If `200 OK`, ESP32 renames the file to `_SYNCED.txt`. If failed, file is preserved.
+   - Measures and logs pure Wi-Fi transfer speed separately from the Android Relay acknowledgment wait time.
+   - Android Relay saves the file to persistent phone storage and immediately returns `200 OK` (<50ms), forwarding to Homelab asynchronously in the background.
+   - If `200 OK`, ESP32 increments `syncedCount` and renames the file to `_SYNCED.txt`. If failed, file is preserved.
 4. **Telegram Notifications (`sendTelegramMessage`):**
    - Controlled by `telegram_send_message` (master switch in `config.h` / `config.json`).
    - If no new sessions were found: sends notification only if `telegram_send_if_empty == true`.

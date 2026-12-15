@@ -23,10 +23,13 @@ import androidx.appcompat.app.AppCompatActivity
 class MainActivity : AppCompatActivity() {
 
     private lateinit var statusTextView: TextView
+    private lateinit var queueTextView: TextView
     private lateinit var logTextView: TextView
     private lateinit var ipEditText: EditText
     private lateinit var btnToggleService: Button
     private lateinit var btnBatteryOpt: Button
+    private lateinit var btnRetryNow: Button
+    private lateinit var btnClearRejected: Button
 
     companion object {
         private const val PERMISSION_REQUEST_POST_NOTIFICATIONS = 101
@@ -46,17 +49,17 @@ class MainActivity : AppCompatActivity() {
             text = "R9 GPS Logger Relay"
             textSize = 20f
             setTypeface(null, Typeface.BOLD)
-            setPadding(0, 0, 0, 16)
+            setPadding(0, 0, 0, 12)
         }
 
         statusTextView = TextView(this).apply {
             textSize = 14f
-            setPadding(0, 0, 0, 16)
+            setPadding(0, 0, 0, 12)
         }
 
         val buttonContainer = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            setPadding(0, 0, 0, 16)
+            setPadding(0, 0, 0, 12)
         }
 
         btnToggleService = Button(this).apply {
@@ -85,15 +88,57 @@ class MainActivity : AppCompatActivity() {
         buttonContainer.addView(btnToggleService, btnParams)
         buttonContainer.addView(btnBatteryOpt, btnBatteryParams)
 
-        val ipTitle = TextView(this).apply {
-            text = "Homelab Target IPs (Comma-separated priority list):"
+        // Store-and-Forward Queue Status & Controls
+        val queueTitle = TextView(this).apply {
+            text = "Upload Queue (Saved on Phone -> Homelab)"
             textSize = 14f
             setTypeface(null, Typeface.BOLD)
             setPadding(0, 8, 0, 4)
         }
 
+        queueTextView = TextView(this).apply {
+            textSize = 13f
+            setPadding(0, 0, 0, 8)
+        }
+
+        val queueButtons = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, 0, 0, 12)
+        }
+
+        btnRetryNow = Button(this).apply {
+            text = "Retry Now"
+            setOnClickListener {
+                RelayService.triggerRetryNow(this@MainActivity)
+            }
+        }
+
+        btnClearRejected = Button(this).apply {
+            text = "Clear Rejected"
+            setOnClickListener {
+                RelayService.clearRejectedFiles(this@MainActivity)
+                updateQueueUI()
+            }
+        }
+
+        val retryParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+            marginEnd = 8
+        }
+        val clearParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+            marginStart = 8
+        }
+        queueButtons.addView(btnRetryNow, retryParams)
+        queueButtons.addView(btnClearRejected, clearParams)
+
+        val ipTitle = TextView(this).apply {
+            text = "Homelab Target IPs (Comma-separated priority list):"
+            textSize = 14f
+            setTypeface(null, Typeface.BOLD)
+            setPadding(0, 4, 0, 4)
+        }
+
         ipEditText = EditText(this).apply {
-            setText(prefs.getString("target_ips", "192.168.0.5, 100.75.201.72, 180.129.49.30"))
+            setText(prefs.getString("target_ips", BuildConfig.DEFAULT_TARGET_IPS))
             textSize = 14f
             addTextChangedListener(object : TextWatcher {
                 override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
@@ -108,7 +153,7 @@ class MainActivity : AppCompatActivity() {
             text = "--- Activity & Logs (Runs in Background) ---"
             textSize = 13f
             setTypeface(null, Typeface.BOLD)
-            setPadding(0, 16, 0, 8)
+            setPadding(0, 12, 0, 8)
         }
 
         logTextView = TextView(this).apply {
@@ -127,6 +172,9 @@ class MainActivity : AppCompatActivity() {
         rootLayout.addView(headerTitle)
         rootLayout.addView(statusTextView)
         rootLayout.addView(buttonContainer)
+        rootLayout.addView(queueTitle)
+        rootLayout.addView(queueTextView)
+        rootLayout.addView(queueButtons)
         rootLayout.addView(ipTitle)
         rootLayout.addView(ipEditText)
         rootLayout.addView(logTitle)
@@ -151,6 +199,9 @@ class MainActivity : AppCompatActivity() {
         RelayService.onStatusChange = {
             runOnUiThread { updateUI() }
         }
+        RelayService.onQueueChange = {
+            runOnUiThread { updateQueueUI() }
+        }
         updateUI()
     }
 
@@ -158,6 +209,7 @@ class MainActivity : AppCompatActivity() {
         super.onPause()
         RelayService.onLogMessage = null
         RelayService.onStatusChange = null
+        RelayService.onQueueChange = null
     }
 
     private fun requestNotificationPermissionIfNeeded() {
@@ -209,6 +261,37 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun updateQueueUI() {
+        val pending = RelayService.getPendingFiles(this)
+        val rejected = RelayService.getRejectedFiles(this)
+
+        val sb = StringBuilder()
+        val uploadingTag = if (RelayService.isUploading) " (uploading...)" else ""
+        sb.append("Pending: ${pending.size}$uploadingTag")
+        if (pending.isNotEmpty()) {
+            pending.take(5).forEach { f ->
+                sb.append("\n  • ${f.name} (${f.length() / 1024} KB)")
+            }
+            if (pending.size > 5) {
+                sb.append("\n  ...and ${pending.size - 5} more")
+            }
+        }
+
+        if (rejected.isNotEmpty()) {
+            sb.append("\nRejected (invalid/skipped): ${rejected.size}")
+            rejected.take(3).forEach { (f, reason) ->
+                sb.append("\n  ✕ ${f.name}: $reason")
+            }
+            if (rejected.size > 3) {
+                sb.append("\n  ...and ${rejected.size - 3} more")
+            }
+        }
+
+        queueTextView.text = sb.toString()
+        btnRetryNow.isEnabled = pending.isNotEmpty()
+        btnClearRejected.isEnabled = rejected.isNotEmpty()
+    }
+
     private fun updateUI() {
         val running = RelayService.isRunning
         val ip = RelayService.getLocalIpAddress()
@@ -224,6 +307,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         updateBatteryButton()
+        updateQueueUI()
         updateLogsUI()
     }
 

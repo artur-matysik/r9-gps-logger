@@ -5,24 +5,32 @@ The ESP32 is equipped with an incredibly limited TCP Window size (around 5.8KB).
 
 Uploading a 2MB log file directly from the ESP32 to a Homelab over a cellular hotspot took roughly **77 seconds** (averaging ~25 KB/s). 
 
-## The Solution: Store-and-Forward Architecture
-To bypass this hardware limitation, we introduce the **Android Relay**.
-1. **Local Wi-Fi Dump:** When the `SYNC` button is pressed on the ESP32, it connects to the Android phone's Hotspot and dumps the 2MB log file to the phone over the local network (averaging ~310 KB/s, completing in ~6 seconds).
-2. **Cellular Forwarding:** The Android App instantly accepts the file and streams it to the remote Homelab using the phone's native Cellular connection. Because modern Android devices have massive TCP Window buffers, they easily negotiate 2+ MB/s over Cellular, completing the remote upload in <1 second.
-3. **Synchronous Acknowledgment:** The Android app blocks the ESP32's HTTP response until the Homelab explicitly confirms receipt (`HTTP 200`). If the Homelab accepts it, Android returns `200 OK` to the ESP32, which renames the file to `_SYNCED.txt`. If the Homelab is unreachable, Android returns `503 Unavailable`, forcing the ESP32 to preserve the log for the next sync attempt.
+## The Solution: Decoupled Store-and-Forward Architecture
+To bypass the ESP32's TCP BDP limitation and survive weak trackside cellular/roaming coverage, the **Android Relay** decouples local ingestion from remote Homelab delivery:
+1. **Local Wi-Fi Dump & Immediate ACK:** When `SYNC` is pressed on the ESP32, it connects to the Android phone's Hotspot and dumps each log over local Wi-Fi (~310 KB/s, ~6 seconds for 2MB). The app saves the file atomically to persistent internal storage (`pending_uploads/`) and immediately returns `200 OK` so the ESP32 marks it `_SYNCED.txt` — you can turn off Wi-Fi / Hotspot right away.
+2. **Asynchronous Cellular Forwarding with Retries:** `RelayService` drains `pending_uploads/` in the background (**newest-first**), probing configured Homelab IPs **in parallel** (5s roaming-friendly timeout) and automatically retrying transient network failures with exponential backoff (`10s` → `30s` → `60s` → `120s`).
+3. **Corrupted / No-Fix Isolation:** Permanent server rejections (such as `HTTP 400 No valid GPS points` or `409 Duplicate`) are moved out of the retry queue into `rejected_uploads/` with the server's error message so a bad file never blocks valid sessions.
 
 ## Features
+* **Persistent Upload Queue & Controls:** Survives weak roaming, offline periods, and app restarts. The UI shows pending and rejected files with **Retry Now** and **Clear Rejected** buttons.
 * **Background Service Execution:** Runs as an Android Foreground Service (`RelayService`) with an ongoing notification. You can lock your phone screen, switch apps, or keep the phone in your pocket during a track session without interrupting the relay.
 * **CPU WakeLock & High-Perf WifiLock:** Prevents Android Doze and Wi-Fi power-saving throttling while the screen is turned off.
-* **Zero-Touch Auto-Routing:** The app contains a prioritised comma-separated list of Homelab IP addresses (e.g., Local Wi-Fi, Tailscale VPN, Public IP). It rapidly pings the list and seamlessly locks onto the fastest available route.
+* **Parallel Zero-Touch Auto-Routing:** Probes your prioritised comma-separated list of Homelab IPs (Local Wi-Fi, Tailscale VPN, Public IP) in parallel and selects the highest-priority reachable route.
 * **Tailscale Support:** Automatically routes traffic securely through the Android phone's active Tailscale tunnel, eliminating the need to expose Port 3000 on the Homelab router.
 * **Samsung-Compatible:** Includes one-tap prompt to disable OEM battery optimization (`REQUEST_IGNORE_BATTERY_OPTIMIZATIONS`), preventing Samsung OneUI from killing the background service.
+
+## Configuration (Default Homelab IPs)
+Before building, copy `local.properties.example` to `local.properties` (gitignored) and set your comma-separated priority list of Homelab target IPs:
+```properties
+DEFAULT_TARGET_IPS=<YOUR_HOMELAB_LAN_IP>, <YOUR_HOMELAB_TAILSCALE_IP>
+```
+Gradle injects `DEFAULT_TARGET_IPS` into `BuildConfig.DEFAULT_TARGET_IPS` as the initial fallback for fresh installs. You can also edit the IP list at any time inside the app UI (saved to `SharedPreferences`).
 
 ## Installation & Compilation
 This app is designed to be built headlessly without requiring Android Studio on your local machine.
 
 ### Building via Docker (Homelab)
-1. Transfer the `android-relay` directory to your Homelab.
+1. Ensure `android-relay/local.properties` is configured and transfer the `android-relay` directory to your Homelab.
 2. Run the Mingc Android Build Box container to compile the APK:
    ```bash
    docker run --rm -v ~/android-relay:/project mingc/android-build-box bash -c 'cd /project && ./gradlew clean assembleDebug'

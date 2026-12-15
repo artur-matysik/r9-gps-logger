@@ -1,5 +1,5 @@
 /// <reference types="@types/google.maps" />
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { APIProvider, Map as GoogleMap, useMap } from '@vis.gl/react-google-maps';
 import type { TrackPoint } from '../utils/telemetryParser';
 import type { GateDef, Lap } from '../utils/lapTimer';
@@ -78,6 +78,7 @@ const MapOverlays = ({
   const [refLinePoly, setRefLinePoly] = useState<google.maps.Polyline | null>(null);
   const [overlays, setOverlays] = useState<(google.maps.Polyline | google.maps.Marker)[]>([]);
   const [marker, setMarker] = useState<google.maps.Marker | null>(null);
+  const lastFocusKeyRef = useRef<string | number | undefined>(undefined);
 
   const offsetLat = mapOffset?.lat || 0;
   const offsetLng = mapOffset?.lng || 0;
@@ -91,9 +92,16 @@ const MapOverlays = ({
     return () => window.removeEventListener('resize', handleResize);
   }, [map]);
 
-  // Fit bounds strictly when focusKey, activeTab, selectedTurnId, selectedSectorNumber, or points change
+  // Fit bounds strictly when focusKey, activeTab, selectedTurnId, selectedSectorNumber, or points change.
+  // While actively editing a track (placing/dragging S/F or turn gates/apex), never re-fit just because
+  // `points` re-computed from processLaps() — only re-fit if focusKey explicitly changed.
   useEffect(() => {
     if (!map) return;
+
+    if (isEditing && lastFocusKeyRef.current === focusKey) {
+      return;
+    }
+    lastFocusKeyRef.current = focusKey;
 
     const isMobile = typeof window !== 'undefined' && window.innerWidth < 768;
 
@@ -224,7 +232,7 @@ const MapOverlays = ({
       map.setCenter({ lat: c[1] + offsetLat, lng: c[0] + offsetLng });
       map.setZoom(16);
     }
-  }, [map, focusKey, activeTab, selectedTurnId, selectedSectorNumber, points]);
+  }, [map, focusKey, activeTab, selectedTurnId, selectedSectorNumber, points, isEditing]);
 
   // Draw the main trajectory (with optional per-lap colorization)
   useEffect(() => {

@@ -390,7 +390,7 @@ export default function SectorDashboard({
                   <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 text-center text-[10px] font-mono bg-neutral-900/60 p-2 rounded">
                     <div>
                       <div className="text-neutral-500 text-[9px]">Best Lap</div>
-                      <div className="font-bold text-emerald-400">{session.best_lap_time ? `${(session.best_lap_time / 1000).toFixed(2)}s` : '--'}</div>
+                      <div className="font-bold text-emerald-400">{session.best_lap_time ? formatLapTime(session.best_lap_time) : '--:--.---'}</div>
                     </div>
                     <div>
                       <div className="text-neutral-500 text-[9px]">Theoretical</div>
