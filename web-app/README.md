@@ -25,13 +25,13 @@ React-based Progressive Web App (PWA) designed to visualize, parse, and analyze 
   - **Start/Finish Line:** Geodetic gate with directional arrow and map calibration offset.
   - **Multi-Split Sectors:** Add, reposition, and calibrate sequential sector timing gates (S1, S2, ..., SN) linked directly to turn boundaries.
   - **Turns & Cornering Analysis:** Define numbered corners with Entry Gate, Exit Gate, Left/Right direction, and inner curb Apex target pin. Includes the option to enable or disable individual corners in analysis and navigation.
-  - **Reference Line Management with Bike Separation:** Store reference lines categorized by motorcycle (`bikeName`), suggest using the all-time fastest lap across all logged sessions, upload reference trajectories (JSON/CSV), designate any session lap as reference, or delete lines individually.
+  - **Reference Line Management with Bike Separation & Fastest-Lap Default:** Store reference lines categorized by motorcycle (`bikeName`), automatically default to the fastest lap recorded on the track when no explicit reference line is saved, upload reference trajectories (JSON/CSV), designate any session lap as reference, or delete lines individually.
+  - **Historical Session Recalculation & Mobile Track Editor:** Updating a track definition automatically recalculates lap counts and best lap times across all historical sessions on that track. On mobile screens, the Track Editor renders below the map with a Collapse/Expand toggle so the map remains unobstructed while dragging gates and apex pins.
   - **Track Export & Import:** In Config → Manage Tracks, the download button on each track saves its complete definition (start/finish gate, sectors, turns, reference lines, map offset) as `<Track_Name>.track.json`. **Import Track** loads such a file; if a track with the same ID or name already exists, you can overwrite it or import it as a copy.
 * **Lap & Sector Detection:** Powered by Turf.js geospatial math with sub-millisecond interpolated split times and Theoretical Best Lap calculation.
-* **Turn Cornering Analytics & Coaching:**
-  - Turn time (elapsed time from entry gate to exit gate), Entry speed, Lowest / Apex speed ($v_{\text{min}}$), and Exit speed per corner.
-  - Speed deltas and guidance alerts focused strictly on entry speed and exit speed deltas vs reference line; fallback to clean standard statistics when no reference line is present.
-  - Lap-by-lap comparison table filtered strictly to enabled turns with columns for Lap, Time (turn duration), Entry, Slowest ($v_{\text{min}}$), and Exit.
+* **Turn Cornering Analytics:**
+  - Turn time (elapsed time from entry gate to exit gate, shortest = best), Entry speed, Lowest / Apex speed ($v_{\text{min}}$), and Exit speed per corner.
+  - Always displays color-coded deltas relative to the active reference line (`-0.123s`, `+9.9km/h`) in both the summary KPI cards and every cell of the Lap-by-Lap Turn Comparison table, with per-lap color badges matching the map, chart, and sidebar.
 * **Synchronized Telemetry Chart:** Apache ECharts speed-distance curve synced in real time with the map position marker.
 * **Display Options & Line Styling Customization:**
   - **Laps by Color:** Dynamically calculates distinct, vibrant colors across the 360° color wheel for any number of laps using golden angle distribution, matching map paths and chart curves 1:1.

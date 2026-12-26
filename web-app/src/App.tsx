@@ -1,10 +1,11 @@
 import { useState, useRef, useMemo, useEffect } from 'react';
 import { Upload, Timer, X, AlertTriangle } from 'lucide-react';
+import * as turf from '@turf/turf';
 import type { TrackPoint } from './utils/telemetryParser';
-import { detectLaps, generateGateLine } from './utils/lapTimer';
+import { detectLaps, generateGateLine, formatLapTime } from './utils/lapTimer';
 import type { Lap, GateDef } from './utils/lapTimer';
-import { findNearbyTrack, saveTrack, editTrack, normalizeTrack, getEffectiveReferenceLine, fetchRemoteTracks } from './utils/trackManager';
-import type { SavedTrack } from './utils/trackManager';
+import { findNearbyTrack, saveTrack, editTrack, normalizeTrack, getEffectiveReferenceLine, fetchRemoteTracks, persistTracks, getSavedTracks } from './utils/trackManager';
+import type { SavedTrack, ReferenceLine } from './utils/trackManager';
 import { analyzeLapTurns } from './utils/turnAnalyzer';
 import { analyzeLapSectors } from './utils/sectorAnalyzer';
 
@@ -63,6 +64,8 @@ export default function App() {
 
   const [allSessionsList, setAllSessionsList] = useState<SessionMeta[]>([]);
   const [daySessionsData, setDaySessionsData] = useState<{ session: SessionMeta; laps: Lap[]; points: TrackPoint[] }[]>([]);
+  const [autoRefLine, setAutoRefLine] = useState<ReferenceLine | null>(null);
+  const [recalcProgress, setRecalcProgress] = useState<string | null>(null);
 
   const [zoomWindow, setZoomWindow] = useState<[number, number] | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -278,21 +281,103 @@ export default function App() {
     }
   };
 
-  // Load session list and auto-load most recent session on startup
+  // Load tracks from backend first, then load session list and auto-load most recent session on startup
   useEffect(() => {
-    fetchSessions().then(sessions => {
-      setAllSessionsList(sessions);
-      if (!initialAutoLoadDone.current && sessions.length > 0 && !currentSessionId) {
-        initialAutoLoadDone.current = true;
-        const sorted = [...sessions].sort((a, b) => new Date(b.start_time).getTime() - new Date(a.start_time).getTime());
-        if (sorted[0]) {
-          handleSelectSession(sorted[0]);
+    let cancelled = false;
+    const init = async () => {
+      try {
+        if (!initialAutoLoadDone.current) {
+          await fetchRemoteTracks();
         }
+        const sessions = await fetchSessions();
+        if (cancelled) return;
+        setAllSessionsList(sessions);
+        if (!initialAutoLoadDone.current && sessions.length > 0 && !currentSessionId) {
+          initialAutoLoadDone.current = true;
+          const sorted = [...sessions].sort((a, b) => new Date(b.start_time).getTime() - new Date(a.start_time).getTime());
+          if (sorted[0]) {
+            handleSelectSession(sorted[0]);
+          }
+        }
+      } catch (err) {
+        console.error("Failed to load sessions on startup:", err);
       }
-    }).catch(err => {
-      console.error("Failed to load sessions on startup:", err);
-    });
+    };
+    init();
+    return () => { cancelled = true; };
   }, [refreshTrigger]);
+
+  // Recalculate stored lap_count & best_lap_time for all past sessions matching a track after track definition edits
+  const recalculateTrackSessions = async (track: SavedTrack) => {
+    const candidates = allSessionsList.filter(
+      s => !s.track_name || s.track_name.toLowerCase() === track.name.toLowerCase()
+    );
+    if (candidates.length === 0) return;
+
+    const sfGate: GateDef = {
+      id: track.id,
+      bearing: track.startFinish.bearing,
+      line: generateGateLine(track.startFinish.centerLngLat, track.startFinish.bearing, track.startFinish.widthMeters)
+    };
+    const sectorGates: GateDef[] = (track.sectors || [])
+      .map((s): GateDef | null => {
+        const turn = (track.turns || []).find(t => t.id === s.turnId);
+        if (!turn) return null;
+        const gate = s.boundary === 'entry' ? turn.entryGate : turn.exitGate;
+        if (!gate) return null;
+        return {
+          id: s.id,
+          bearing: gate.bearing,
+          widthMeters: gate.widthMeters,
+          line: generateGateLine(gate.centerLngLat, gate.bearing, gate.widthMeters)
+        };
+      })
+      .filter((g): g is GateDef => g !== null);
+
+    const trackCenterPt = turf.point(track.startFinish.centerLngLat);
+    let updatedAny = false;
+
+    for (let i = 0; i < candidates.length; i++) {
+      const s = candidates[i];
+      setRecalcProgress(`Recalculating ${i + 1}/${candidates.length}...`);
+      try {
+        const pts = await fetchSessionData(s.id);
+        if (!pts || pts.length < 2) continue;
+
+        const sessionStartPt = turf.point([pts[0].lng, pts[0].lat]);
+        const distKm = turf.distance(trackCenterPt, sessionStartPt, { units: 'kilometers' });
+        if (distKm > 5) continue;
+
+        const detected = detectLaps(pts, sfGate, sectorGates);
+        const regularLaps = detected.filter(
+          l => l.lapType !== 'pre-lap' && l.lapType !== 'post-lap' && l.lapNumber > 0 && l.lapTimeMs > 0
+        );
+        const bestLapTime = regularLaps.length > 0
+          ? Math.min(...regularLaps.map(l => l.lapTimeMs))
+          : null;
+
+        if (
+          s.best_lap_time !== bestLapTime ||
+          s.lap_count !== regularLaps.length ||
+          s.track_name !== track.name
+        ) {
+          await updateSession(s.id, {
+            best_lap_time: bestLapTime,
+            lap_count: regularLaps.length,
+            track_name: track.name
+          });
+          updatedAny = true;
+        }
+      } catch (e) {
+        console.error(`Failed to recalculate session ${s.id}:`, e);
+      }
+    }
+
+    setRecalcProgress(null);
+    if (updatedAny) {
+      setRefreshTrigger(prev => prev + 1);
+    }
+  };
 
   // Immediate incorporation of edited track values into current session
   const handleEditorTrackChange = (updatedTrack: SavedTrack) => {
@@ -360,17 +445,23 @@ export default function App() {
     handleEditorTrackChange({ ...tempTrack, turns: updatedTurns });
   };
 
-  const handleSaveTrack = () => {
+  const handleSaveTrack = async () => {
     if (!tempTrack) return;
     
     if (activeTrack && activeTrack.id === tempTrack.id) {
       const updated = editTrack(tempTrack);
+      const savedOk = await persistTracks(getSavedTracks());
       setActiveTrack(updated);
       setIsEditing(false);
       setTempTrack(null);
-      processLaps(trackPoints, updated);
+      await processLaps(trackPoints, updated);
       setMapFocusKey('track_' + updated.id + '_' + Date.now());
-      alert("Track definition updated successfully!");
+      if (!savedOk) {
+        alert("Track updated locally, but failed to sync to the backend server. Please check backend connectivity.");
+      } else {
+        alert("Track definition updated! Recalculating past sessions in the background...");
+      }
+      recalculateTrackSessions(updated);
     } else {
       let trackName = tempTrack.name;
       if (!trackName || trackName === 'New Track' || trackName.trim() === '') {
@@ -382,18 +473,24 @@ export default function App() {
         ...tempTrack,
         name: trackName
       });
+      const savedOk = await persistTracks(getSavedTracks());
       // Only overwrite activeTrack and current session stats if the saved track is near the loaded session (or no session is loaded)
       const isNearSession = trackPoints.length > 0 && findNearbyTrack([trackPoints[0].lng, trackPoints[0].lat], 5)?.id === newTrack.id;
       if (trackPoints.length === 0 || isNearSession) {
         setActiveTrack(newTrack);
-        processLaps(trackPoints, newTrack);
+        await processLaps(trackPoints, newTrack);
         setMapFocusKey('track_' + newTrack.id + '_' + Date.now());
       } else if (activeTrack) {
         processLaps(trackPoints, activeTrack, undefined, true);
       }
       setIsEditing(false);
       setTempTrack(null);
-      alert("Track saved! It will automatically load for future sessions near this location.");
+      if (!savedOk) {
+        alert("Track saved locally, but failed to sync to the backend server.");
+      } else {
+        alert("Track saved! It will automatically load for future sessions near this location.");
+      }
+      recalculateTrackSessions(newTrack);
     }
   };
 
@@ -518,9 +615,108 @@ export default function App() {
   const activeBikeName = activeSession?.bike_name || null;
   const activeBikeId = activeSession?.bike_id || null;
 
-  const effectiveRefLine = useMemo(() => {
+  const explicitRefLine = useMemo(() => {
     return getEffectiveReferenceLine(displayTrack, activeBikeName, activeBikeId);
   }, [displayTrack, activeBikeName, activeBikeId]);
+
+  // Default reference line: fastest lap recorded on this track when no explicit reference line is configured
+  useEffect(() => {
+    if (!displayTrack || explicitRefLine) {
+      setAutoRefLine(null);
+      return;
+    }
+
+    let cancelled = false;
+
+    const buildRefFromLap = (lap: Lap, sessionId?: string, bikeId?: string | null, bikeName?: string | null): ReferenceLine => {
+      const lapStartMs = lap.points[0]?.time?.getTime() ?? 0;
+      return {
+        id: `auto_ref_${displayTrack.id}_${sessionId || 'current'}_${lap.lapNumber}`,
+        name: `Fastest Lap (L${lap.lapNumber} - ${formatLapTime(lap.lapTimeMs)})`,
+        bikeId: bikeId ?? null,
+        bikeName: bikeName ?? null,
+        sessionId,
+        lapNumber: lap.lapNumber,
+        lapTimeMs: lap.lapTimeMs,
+        createdAt: new Date().toISOString(),
+        points: lap.points.map(p => ({
+          lat: p.lat,
+          lng: p.lng,
+          speedKmH: p.speedKmH,
+          timeMs: p.time.getTime() - lapStartMs
+        }))
+      };
+    };
+
+    const resolveFastestTrackLap = async () => {
+      const trackSessions = allSessionsList.filter(
+        s => s.best_lap_time && s.best_lap_time > 0 && s.track_name && s.track_name.toLowerCase() === displayTrack.name.toLowerCase()
+      );
+
+      // Prefer bike-matching sessions if available, otherwise overall fastest on track
+      let pool = trackSessions;
+      if (activeBikeId || activeBikeName) {
+        const bikeMatched = trackSessions.filter(s =>
+          (activeBikeId && s.bike_id === activeBikeId) ||
+          (activeBikeName && s.bike_name?.toLowerCase() === activeBikeName.toLowerCase())
+        );
+        if (bikeMatched.length > 0) pool = bikeMatched;
+      }
+
+      const fastestSession = pool.length > 0
+        ? pool.reduce((best, s) => ((s.best_lap_time || Infinity) < (best.best_lap_time || Infinity) ? s : best), pool[0])
+        : null;
+
+      // Also check current session's fastest regular lap in case it hasn't been indexed or is faster
+      const currentRegularLaps = laps.filter(
+        l => l.lapType !== 'pre-lap' && l.lapType !== 'post-lap' && l.lapNumber > 0 && l.lapTimeMs > 0 && l.points.length > 5
+      );
+      const currentFastestLap = currentRegularLaps.length > 0
+        ? currentRegularLaps.reduce((best, l) => (l.lapTimeMs < best.lapTimeMs ? l : best), currentRegularLaps[0])
+        : null;
+
+      if (fastestSession && (!currentFastestLap || (fastestSession.best_lap_time || Infinity) < currentFastestLap.lapTimeMs)) {
+        if (fastestSession.id === currentSessionId && currentFastestLap) {
+          if (!cancelled) {
+            setAutoRefLine(buildRefFromLap(currentFastestLap, currentSessionId, activeBikeId, activeBikeName));
+          }
+          return;
+        }
+        try {
+          const pts = await fetchSessionData(fastestSession.id);
+          if (cancelled || !pts || pts.length < 10) return;
+          const sfGate: GateDef = {
+            id: displayTrack.id,
+            bearing: displayTrack.startFinish.bearing,
+            widthMeters: displayTrack.startFinish.widthMeters,
+            line: generateGateLine(displayTrack.startFinish.centerLngLat, displayTrack.startFinish.bearing, displayTrack.startFinish.widthMeters)
+          };
+          const detected = detectLaps(pts, sfGate);
+          const valid = detected.filter(
+            l => l.lapType !== 'pre-lap' && l.lapType !== 'post-lap' && l.lapNumber > 0 && l.lapTimeMs > 0 && l.points.length > 5
+          );
+          if (valid.length > 0 && !cancelled) {
+            const bestLap = valid.reduce((best, l) => (l.lapTimeMs < best.lapTimeMs ? l : best), valid[0]);
+            setAutoRefLine(buildRefFromLap(bestLap, fastestSession.id, fastestSession.bike_id, fastestSession.bike_name));
+            return;
+          }
+        } catch (e) {
+          console.error('Failed to auto-extract fastest track lap for default reference:', e);
+        }
+      }
+
+      if (currentFastestLap && !cancelled) {
+        setAutoRefLine(buildRefFromLap(currentFastestLap, currentSessionId || undefined, activeBikeId, activeBikeName));
+      } else if (!cancelled) {
+        setAutoRefLine(null);
+      }
+    };
+
+    resolveFastestTrackLap();
+    return () => { cancelled = true; };
+  }, [displayTrack, explicitRefLine, allSessionsList, activeBikeId, activeBikeName, laps, currentSessionId]);
+
+  const effectiveRefLine = explicitRefLine || autoRefLine;
 
   const enabledTurns = useMemo(() => {
     return (displayTrack?.turns || []).filter(t => t.enabled !== false);
@@ -622,6 +818,11 @@ export default function App() {
                   <span className="hidden sm:inline">Show Layout</span>
                   <span className="sm:hidden">Layout</span>
                 </label>
+                {recalcProgress && (
+                  <span className="px-2 py-0.5 text-[10px] font-medium text-amber-300 bg-amber-950/60 border border-amber-600/40 rounded-full whitespace-nowrap animate-pulse">
+                    {recalcProgress}
+                  </span>
+                )}
               </div>
             )}
           </div>
@@ -686,7 +887,7 @@ export default function App() {
               ) : null}
 
               {/* Map Section (Top/Left) */}
-              <div className={activeTab === 'laps' ? "h-[45vh] md:h-auto md:flex-1 relative" : "h-[35vh] md:h-[45vh] relative"}>
+              <div className={isEditing ? "h-[50vh] md:h-auto md:flex-1 relative" : activeTab === 'laps' ? "h-[45vh] md:h-auto md:flex-1 relative" : "h-[35vh] md:h-[45vh] relative"}>
                 <TrackMap 
                   points={visiblePoints}
                   gateDef={activeGateDef}
@@ -716,7 +917,7 @@ export default function App() {
                   onTurnGateDrag={handleTurnGateDrag}
                   onApexDrag={handleApexDrag}
                 />
-                <div className="absolute p-2 text-xs rounded shadow bg-black/60 top-4 left-4 backdrop-blur-sm pointer-events-none">
+                <div className={`absolute p-2 text-xs rounded shadow bg-black/60 top-4 left-4 backdrop-blur-sm pointer-events-none ${isEditing ? 'hidden md:block' : ''}`}>
                   <p>{isEditing ? "Drag gates/apex on map or use editor tabs to define turns, sectors, and reference line." : 
                       activeTab === 'turns' ? "Map zoomed to active turn. Select turn or change focus scope." :
                       activeTab === 'sectors' ? "Map zoomed to active sector. Select sector or change focus scope." :
@@ -724,28 +925,53 @@ export default function App() {
                 </div>
 
                 {isEditing && tempTrack && (
-                   <TrackEditor 
-                     track={tempTrack}
-                     activeLapPoints={visiblePoints}
-                     selectedLap={currentLap}
-                     laps={laps}
-                     allSessions={allSessionsList}
-                     activeBikeName={activeBikeName}
-                     activeBikeId={activeBikeId}
-                     isUpdating={!!activeTrack && activeTrack.id === tempTrack.id}
-                     activeTab={editorTab}
-                     onTabChange={setEditorTab}
-                     editingTarget={editingTarget}
-                     onEditingTargetChange={setEditingTarget}
-                     onChange={handleEditorTrackChange}
-                     onSave={handleSaveTrack}
-                     onCancel={handleCancelEdit}
-                   />
+                   <div className="hidden md:block">
+                     <TrackEditor 
+                       track={tempTrack}
+                       activeLapPoints={visiblePoints}
+                       selectedLap={currentLap}
+                       laps={laps}
+                       allSessions={allSessionsList}
+                       activeBikeName={activeBikeName}
+                       activeBikeId={activeBikeId}
+                       isUpdating={!!activeTrack && activeTrack.id === tempTrack.id}
+                       activeTab={editorTab}
+                       onTabChange={setEditorTab}
+                       editingTarget={editingTarget}
+                       onEditingTargetChange={setEditingTarget}
+                       onChange={handleEditorTrackChange}
+                       onSave={handleSaveTrack}
+                       onCancel={handleCancelEdit}
+                     />
+                   </div>
                 )}
               </div>
+
+              {/* Mobile Track Editor (placed cleanly below map so map is never obscured) */}
+              {isEditing && tempTrack && (
+                <div className="md:hidden border-t border-neutral-800 bg-neutral-900">
+                  <TrackEditor 
+                    track={tempTrack}
+                    activeLapPoints={visiblePoints}
+                    selectedLap={currentLap}
+                    laps={laps}
+                    allSessions={allSessionsList}
+                    activeBikeName={activeBikeName}
+                    activeBikeId={activeBikeId}
+                    isUpdating={!!activeTrack && activeTrack.id === tempTrack.id}
+                    activeTab={editorTab}
+                    onTabChange={setEditorTab}
+                    editingTarget={editingTarget}
+                    onEditingTargetChange={setEditingTarget}
+                    onChange={handleEditorTrackChange}
+                    onSave={handleSaveTrack}
+                    onCancel={handleCancelEdit}
+                  />
+                </div>
+              )}
               
               {/* Bottom Area: Chart for Laps, Dashboard for Turns or Sectors */}
-              {activeTab === 'laps' && (
+              {activeTab === 'laps' && !isEditing && (
                 <div className="h-[25vh] md:h-[30vh] border-t border-neutral-800 p-2 sm:p-4 bg-neutral-900">
                   <TelemetryChart 
                     points={visiblePoints} 
@@ -781,6 +1007,7 @@ export default function App() {
                     turnMetrics={turnMetrics}
                     allSessionTurnMetrics={allSessionTurnMetrics}
                     referenceLine={effectiveRefLine}
+                    lapsByColor={displayOptions.lapsByColor}
                     onOpenTrackEditor={() => {
                       setActiveTab('config');
                     }}

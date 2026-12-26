@@ -38,7 +38,7 @@ When a log file is uploaded (via multipart `/api/sessions/upload` or streamed `/
 * `PUT /api/sessions/:id`: Update session metadata (track name, `rider_id`/`rider_name`, `bike_id`/`bike_name`, notes). Invalidates cached `.vbo` when rider, bike, or track metadata changes so subsequent exports reflect updated headers.
 * `DELETE /api/sessions/:id`: Removes session from `sessions.json` and deletes raw, vbo, and parsed files on disk.
 * `GET /api/config` & `PUT /api/config`: Get and update user equipment profile (`riders`, `bikes`). `PUT /api/config` reconciles `rider_id` and `bike_id` across all historical sessions in `sessions.json` and reference lines in `tracks.json`, propagating any rider or bike name edits and invalidating affected `.vbo` caches.
-* `GET /api/tracks` & `PUT /api/tracks`: Get and update pre-defined track definitions (reconciling reference line `bikeId` and `bikeName` with `config.json`).
+* `GET /api/tracks` & `PUT /api/tracks`: Get and update pre-defined track definitions (reconciling reference line `bikeId` and `bikeName` with `config.json`). Express JSON body limit is configured to `50mb` so track payloads containing high-rate reference lines never trigger `413 Payload Too Large`.
 
 ## Agent Guidelines
 * Maintain CORS headers for local Vite dev server proxying (`localhost:5173` $\rightarrow$ `localhost:3000`).

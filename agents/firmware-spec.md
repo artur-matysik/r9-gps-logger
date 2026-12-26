@@ -57,7 +57,8 @@ Buttons map dynamic software functions to physical pins using `INPUT_PULLUP`. Th
   * Toggles SD card logging. 
   * If GPS lacks a valid date/time (`year >= 2024`, valid month/day), it generates `/log_1.txt` (incrementing counter).
   * If valid, it converts GPS UTC to local time (via `timezone_offset`) and generates `/log_YYYYMMDD_HHMMSS.txt`.
-  * Tracks `sessionHadValidFix` during the entire session. When stopping, it calculates total duration and renames the file to append `_D<seconds>.txt` (e.g., `/log_YYYYMMDD_HHMMSS_D60.txt`), or `_D<seconds>_NOFIX.txt` if no valid GPS fix was ever acquired during the session. `_NOFIX` files remain on the SD card for inspection but are skipped by automatic sync.
+  * **Continuous Flush & Crash Resilience:** While actively logging, `logFile.flush()` is called every 1 second whenever new NMEA bytes have been written, committing the FAT table and directory file size to the SD card so sudden power loss or battery depletion loses at most 1 second of data instead of producing a 0-byte file.
+  * Tracks `sessionHadValidFix` during the entire session. When stopping, it flushes, checks final file size, and renames the file to append `_D<seconds>.txt` (e.g., `/log_YYYYMMDD_HHMMSS_D60.txt`), `_D<seconds>_EMPTY.txt` if 0 bytes were written, or `_D<seconds>_NOFIX.txt` if no valid GPS fix was ever acquired during the session. `_NOFIX` and `_EMPTY` files remain on the SD card for inspection but are skipped by automatic sync.
 * **WIFI / RADIO:**
   * Cycles Radio Modes sequentially: `RADIO_OFF` $\rightarrow$ `RADIO_AP` $\rightarrow$ `RADIO_MOCK_ESP_NOW` $\rightarrow$ `RADIO_BT` $\rightarrow$ `RADIO_OFF`.
   * Defaults to Button 2 (GPIO 27).
@@ -118,7 +119,7 @@ Uploading large 2MB+ text logs directly from the ESP32 to remote servers over ce
 2. **Wi-Fi Radio Transition:**
    - Swaps to `WIFI_STA` and connects to Hotspot (`HOTSPOT_SSID`) at standard Wi-Fi TX power.
 3. **Scan & Stream Upload to Android Relay (Newest-First):**
-   - Searches SD card root for `/log_*.txt` ignoring `_SYNCED` and `_NOFIX`.
+   - Searches SD card root for `/log_*.txt` ignoring `_SYNCED`, `_NOFIX`, and `_EMPTY`. Any leftover 0-byte log files (e.g. from unexpected power loss) are skipped without failing sync and tagged `_EMPTY.txt`.
    - Sorts matching files **newest-first** (timestamped `/log_YYYYMMDD_...` descending first, followed by fallback `/log_N...` descending) so the most recent session always uploads first.
    - Connects to Android Relay at `http://<gatewayIP>:8000/api/sessions/upload-raw?filename=...` using raw `WiFiClient` with `setNoDelay(true)` and modem sleep disabled (`WiFi.setSleep(false)`).
    - Reads SD card with 40MHz SPI bus and 32KB buffer (`f.setBufferSize(32768)`).

@@ -1,4 +1,4 @@
-import { useMemo } from 'react';
+import { useMemo, useRef, useEffect } from 'react';
 import ReactECharts from 'echarts-for-react';
 import type { TrackPoint } from '../utils/telemetryParser';
 import type { Lap } from '../utils/lapTimer';
@@ -28,6 +28,8 @@ export default function TelemetryChart({
   removePitTime = true,
   minMovingSpeedKmH = 10
 }: TelemetryChartProps) {
+  const chartRef = useRef<ReactECharts>(null);
+  const lastScrubbedMsRef = useRef<number | null>(null);
   
   // Clean points once
   const cleanPoints = useMemo(() => {
@@ -58,17 +60,11 @@ export default function TelemetryChart({
   const options = useMemo(() => {
     if (cleanPoints.length === 0) return {};
 
-    // Find the chart-mapped index of the currentTime to draw a vertical sync line (markLine)
-    let syncMark: { xAxis: number }[] = [];
-    if (currentTime) {
-      syncMark = [{ xAxis: pitTransform.toChartTime(currentTime.getTime()) }];
-    }
-
     const markLineConfig = {
       symbol: ['none', 'none'],
       label: { show: false },
       lineStyle: { color: '#ffffff', width: 1, type: 'solid' },
-      data: syncMark,
+      data: [] as { xAxis: number }[],
       animation: false // prevent lag when scrubbing
     };
 
@@ -144,6 +140,7 @@ export default function TelemetryChart({
     return {
       tooltip: {
         trigger: 'axis',
+        confine: true,
         axisPointer: { 
           type: 'cross',
           handle: { show: true, size: 40, margin: 40 }
@@ -215,13 +212,28 @@ export default function TelemetryChart({
       ],
       series
     };
-  }, [cleanPoints, currentTime, pitTransform, lapsByColor, laps, selectedLapNumber]);
+  }, [cleanPoints, pitTransform, lapsByColor, laps, selectedLapNumber]);
 
-  if (points.length === 0) {
-    return <div className="flex items-center justify-center h-full text-neutral-500">No telemetry data available</div>;
-  }
+  // Update vertical sync markLine imperatively in merge mode so scrubbing never resets the chart or hides the tooltip
+  useEffect(() => {
+    const inst = chartRef.current?.getEchartsInstance();
+    if (!inst || cleanPoints.length === 0) return;
 
-  const onEvents = {
+    const currentMs = currentTime ? currentTime.getTime() : null;
+    if (currentMs !== null && lastScrubbedMsRef.current === currentMs) {
+      // Change originated from the chart's own axisPointer — axisPointer already marks the exact position
+      return;
+    }
+
+    const syncMark = currentMs !== null ? [{ xAxis: pitTransform.toChartTime(currentMs) }] : [];
+    try {
+      inst.setOption({ series: [{ markLine: { data: syncMark } }] }, false);
+    } catch {
+      // Ignore if chart instance is mid-disposal
+    }
+  }, [currentTime, pitTransform, cleanPoints.length]);
+
+  const onEvents = useMemo(() => ({
     datazoom: (params: any) => {
       const zoom = params.batch ? params.batch[0] : params;
       let start = zoom.start ?? 0;
@@ -243,17 +255,23 @@ export default function TelemetryChart({
       if (params.axesInfo && params.axesInfo[0] && params.axesInfo[0].value) {
         const chartTimeMs = params.axesInfo[0].value;
         const realTimeMs = pitTransform.toRealTime(chartTimeMs);
+        lastScrubbedMsRef.current = realTimeMs;
         onTimeScrub(new Date(realTimeMs));
       }
     }
-  };
+  }), [points.length, pitTransform, onZoomChange, onTimeScrub]);
+
+  if (points.length === 0) {
+    return <div className="flex items-center justify-center h-full text-neutral-500">No telemetry data available</div>;
+  }
 
   return (
     <ReactECharts 
-      key={`echart-lap-${selectedLapNumber ?? 'all'}-${points.length}`}
+      ref={chartRef}
+      key={`echart-lap-${selectedLapNumber ?? 'all'}-${lapsByColor ? 'color' : 'mono'}-${points.length}`}
       option={options} 
       style={{ height: '100%', width: '100%' }}
-      notMerge={true}
+      notMerge={false}
       lazyUpdate={true}
       onEvents={onEvents}
     />

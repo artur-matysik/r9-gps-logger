@@ -6,7 +6,7 @@ import type { Lap, GateDef } from '../utils/lapTimer';
 import { formatLapTime, generateGateLine, detectLaps } from '../utils/lapTimer';
 import type { SessionMeta } from '../utils/api';
 import { fetchSessionData } from '../utils/api';
-import { Compass, Route, FileCheck, Trash2, Plus, Upload, Crosshair, Trophy, Bike, Loader2 } from 'lucide-react';
+import { Compass, Route, FileCheck, Trash2, Plus, Upload, Crosshair, Trophy, Bike, Loader2, ChevronDown, ChevronUp } from 'lucide-react';
 
 interface TrackEditorProps {
   track: SavedTrack;
@@ -68,6 +68,7 @@ export default function TrackEditor({
   const [isAddingCustomBike, setIsAddingCustomBike] = useState<boolean>(false);
   const [isLoadingFastest, setIsLoadingFastest] = useState<boolean>(false);
   const [fastestStatusMsg, setFastestStatusMsg] = useState<string>('');
+  const [isMobileCollapsed, setIsMobileCollapsed] = useState<boolean>(false);
 
   const NUDGE_STEP = 0.000009; // ~1 meter
 
@@ -258,11 +259,13 @@ export default function TrackEditor({
       }
 
       const bestLap = valid.reduce((best, l) => (l.lapTimeMs < best.lapTimeMs ? l : best), valid[0]);
+      const lapStartMs = bestLap.points[0]?.time?.getTime() ?? 0;
 
       const refPoints: ReferencePoint[] = bestLap.points.map(p => ({
         lat: p.lat,
         lng: p.lng,
-        speedKmH: p.speedKmH
+        speedKmH: p.speedKmH,
+        timeMs: p.time.getTime() - lapStartMs
       }));
 
       const assignedBike = bikeToAssign !== undefined ? bikeToAssign : (selectedBike || sessionMeta.bike_name || null);
@@ -297,10 +300,12 @@ export default function TrackEditor({
       alert("No valid lap trajectory points available.");
       return;
     }
+    const lapStartMs = lapToUse.points[0]?.time?.getTime() ?? 0;
     const refPoints: ReferencePoint[] = lapToUse.points.map(p => ({
       lat: p.lat,
       lng: p.lng,
-      speedKmH: p.speedKmH
+      speedKmH: p.speedKmH,
+      timeMs: p.time.getTime() - lapStartMs
     }));
 
     const assignedBike = selectedBike || activeBikeName || null;
@@ -329,10 +334,12 @@ export default function TrackEditor({
 
   const handleSetTrajectoryAsReference = () => {
     if (activeLapPoints.length < 5) return;
+    const trajStartMs = activeLapPoints[0]?.time?.getTime() ?? 0;
     const refPoints: ReferencePoint[] = activeLapPoints.map(p => ({
       lat: p.lat,
       lng: p.lng,
-      speedKmH: p.speedKmH
+      speedKmH: p.speedKmH,
+      timeMs: p.time.getTime() - trajStartMs
     }));
     const assignedBike = selectedBike || activeBikeName || null;
     const assignedBikeId = resolveBikeId(assignedBike);
@@ -427,19 +434,28 @@ export default function TrackEditor({
 
 
   return (
-    <div className="absolute top-4 right-4 w-84 bg-neutral-900 border border-neutral-700 rounded-xl shadow-2xl p-4 text-white z-20 backdrop-blur-md bg-opacity-95 flex flex-col max-h-[90vh] overflow-hidden">
+    <div className="w-full md:absolute md:top-4 md:right-4 md:w-84 bg-neutral-900 md:border md:border-neutral-700 md:rounded-xl md:shadow-2xl p-3 md:p-4 text-white z-20 md:backdrop-blur-md md:bg-opacity-95 flex flex-col md:max-h-[85vh] overflow-hidden">
       
       {/* Header */}
-      <div className="flex items-center justify-between pb-3 border-b border-neutral-800">
-        <div>
+      <div className="flex items-center justify-between pb-2.5 md:pb-3 border-b border-neutral-800">
+        <div className="min-w-0">
           <h3 className="text-sm font-bold text-white uppercase tracking-wider flex items-center gap-1.5">
-            <Route className="w-4 h-4 text-emerald-400" />
+            <Route className="w-4 h-4 text-emerald-400 flex-shrink-0" />
             Track Definition Editor
           </h3>
           <p className="text-[11px] text-neutral-400 truncate max-w-[200px]">{track.name}</p>
         </div>
+        <button
+          type="button"
+          onClick={() => setIsMobileCollapsed(prev => !prev)}
+          className="md:hidden flex items-center gap-1 px-2 py-1 text-[11px] font-medium bg-neutral-800 hover:bg-neutral-700 text-neutral-300 rounded border border-neutral-700"
+        >
+          {isMobileCollapsed ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronUp className="w-3.5 h-3.5" />}
+          {isMobileCollapsed ? 'Expand' : 'Hide'}
+        </button>
       </div>
 
+      <div className={`${isMobileCollapsed ? 'hidden md:flex' : 'flex'} flex-col flex-1 min-h-0 overflow-hidden`}>
       {/* Tabs */}
       <div className="grid grid-cols-4 gap-1 p-1 bg-neutral-950 rounded-lg my-3 border border-neutral-800 text-[11px] font-semibold">
         <button
@@ -1174,6 +1190,7 @@ export default function TrackEditor({
           </div>
         )}
 
+      </div>
       </div>
 
       {/* Bottom Footer Actions */}

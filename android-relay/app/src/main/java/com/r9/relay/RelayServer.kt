@@ -24,11 +24,16 @@ class RelayServer(private val context: Context, port: Int = 8000) : NanoHTTPD(po
 
             try {
                 val contentLengthHeader = session.headers["content-length"] ?: session.headers["Content-Length"]
-                val contentLength = contentLengthHeader?.toLongOrNull() ?: 0L
+                val contentLength = contentLengthHeader?.toLongOrNull() ?: -1L
 
-                if (contentLength <= 0) {
+                if (contentLengthHeader == null || contentLength < 0L) {
                     log("Error: Received POST without Content-Length for $filename")
                     return newFixedLengthResponse(Response.Status.BAD_REQUEST, MIME_PLAINTEXT, "Missing Content-Length")
+                }
+
+                if (contentLength == 0L) {
+                    log("Skipping empty file $filename (0 bytes) — returning 200 OK so ESP32 does not retry.")
+                    return newFixedLengthResponse(Response.Status.OK, MIME_PLAINTEXT, "EMPTY_SKIPPED")
                 }
 
                 log("Receiving $filename ($contentLength bytes)...")

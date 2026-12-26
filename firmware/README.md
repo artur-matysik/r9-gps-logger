@@ -41,7 +41,7 @@ Firmware for the R9 GPS Logger built on the ESP32-WROOM-32E and u-blox NEO-8M GN
 ### Action & Sync Confirmations
 * **3x Fast Red:** Recording **STARTED**.
 * **2x Long Green:** Recording **STOPPED** (saved with valid GPS fix).
-* **3x Orange/Yellow:** Recording **STOPPED** (saved as `_NOFIX.txt`, no GPS fix).
+* **3x Orange/Yellow:** Recording **STOPPED** (saved as `_NOFIX.txt` or `_EMPTY.txt` and excluded from auto-sync). Note: active logs are flushed to the SD card every 1 second so sudden power loss loses at most 1 second of data.
 * **4x Fast Red:** SD error (missing card or open failed).
 * **Fast Blinking Purple:** Sync — connecting to Wi-Fi Hotspot.
 * **Solid Purple → Alternating Purple ↔ Cyan:** Sync — connected & actively uploading (toggles every 10%).

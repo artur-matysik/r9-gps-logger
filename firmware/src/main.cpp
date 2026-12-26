@@ -187,6 +187,8 @@ int currentGpsRate = 10; // Overridden by config
 File logFile;
 String currentFileName = "";
 unsigned long logStartTime = 0;
+unsigned long lastLogFlushTime = 0;
+size_t bytesSinceLastFlush = 0;
 unsigned long splashStartTime = 0;
 bool splashActive = false;
 
@@ -295,6 +297,11 @@ bool uploadSingleFile(String filename) {
   f.setBufferSize(32768); // 32KB buffer for optimized FATFS reads
 
   size_t fileSize = f.size();
+  if (fileSize == 0) {
+    Serial.printf("Skipping empty file %s (0 bytes)\n", filename.c_str());
+    f.close();
+    return false;
+  }
   String cleanName = filename.startsWith("/") ? filename.substring(1) : filename;
   IPAddress gateway = WiFi.gatewayIP();
 
@@ -675,9 +682,10 @@ void syncAllLogs(bool isWarmReboot) {
   updateOLED("SYNC: Connected!");
   setNeoPixel(255, 0, 255);
 
-  // Single Pass: Collect all unsynced log files (ignoring _SYNCED and _NOFIX)
+  // Single Pass: Collect all unsynced log files (ignoring _SYNCED, _NOFIX, and _EMPTY)
   updateOLED("SYNC: Scanning...");
   std::vector<String> filesToSync;
+  std::vector<String> emptyFiles;
   File scanRoot = SD.open("/");
   File scanFile = scanRoot.openNextFile();
   while (scanFile) {
@@ -685,14 +693,36 @@ void syncAllLogs(bool isWarmReboot) {
     if (!scanFile.isDirectory()) {
       String fname = String(scanFile.name());
       if (!fname.startsWith("/")) fname = "/" + fname;
-      if (fname.startsWith("/log_") && fname.indexOf("_SYNCED") == -1 && fname.indexOf("_NOFIX") == -1) {
-        filesToSync.push_back(fname);
+      if (fname.startsWith("/log_") &&
+          fname.indexOf("_SYNCED") == -1 &&
+          fname.indexOf("_NOFIX") == -1 &&
+          fname.indexOf("_EMPTY") == -1) {
+        if (scanFile.size() == 0) {
+          emptyFiles.push_back(fname);
+        } else {
+          filesToSync.push_back(fname);
+        }
       }
     }
     scanFile.close();
     scanFile = scanRoot.openNextFile();
   }
   scanRoot.close();
+
+  // Tag any 0-byte leftover logs (e.g. from unexpected power loss) as _EMPTY so they never break sync
+  for (const String& emptyName : emptyFiles) {
+    String tagged = emptyName;
+    if (tagged.endsWith(".txt")) {
+      tagged.replace(".txt", "_EMPTY.txt");
+    } else {
+      tagged += "_EMPTY";
+    }
+    if (SD.rename(emptyName, tagged)) {
+      Serial.println("Skipped empty 0-byte log and renamed to: " + tagged);
+    } else {
+      Serial.println("Skipped empty 0-byte log (rename failed): " + emptyName);
+    }
+  }
 
   // Sort newest-first: timestamped /log_YYYYMMDD_... files first (descending), then fallback /log_N... files (descending)
   auto isTimestampedLog = [](const String& name) -> bool {
@@ -874,6 +904,8 @@ void startLogging() {
   
   setPersistentStatus("");
   logStartTime = millis();
+  lastLogFlushTime = logStartTime;
+  bytesSinceLastFlush = 0;
   sessionHadValidFix = gps.location.isValid();
   isLogging = true;
   Serial.print(F("Started logging to "));
@@ -884,14 +916,25 @@ void startLogging() {
 
 void stopLogging() {
   if (!isLogging) return;
+  size_t finalSize = 0;
   if (logFile) {
+    logFile.flush();
+    finalSize = logFile.size();
     logFile.close();
   }
+  bytesSinceLastFlush = 0;
   isLogging = false;
   
   unsigned long duration = (millis() - logStartTime) / 1000;
   String newFileName = currentFileName;
-  String suffix = "_D" + String(duration) + (sessionHadValidFix ? ".txt" : "_NOFIX.txt");
+  String suffix;
+  if (finalSize == 0) {
+    suffix = "_D" + String(duration) + "_EMPTY.txt";
+  } else if (!sessionHadValidFix) {
+    suffix = "_D" + String(duration) + "_NOFIX.txt";
+  } else {
+    suffix = "_D" + String(duration) + ".txt";
+  }
   newFileName.replace(".txt", suffix);
   
   if (SD.rename(currentFileName, newFileName)) {
@@ -902,7 +945,11 @@ void stopLogging() {
       Serial.println(F("Failed to rename file for duration."));
   }
 
-  if (!sessionHadValidFix) {
+  if (finalSize == 0) {
+    setPersistentStatus("Log empty (0 bytes)");
+    Serial.println(F("Stopped logging (0 bytes written; tagged _EMPTY and excluded from auto-sync)."));
+    blinkLed(255, 160, 0, 3, 200, 120);
+  } else if (!sessionHadValidFix) {
     setPersistentStatus("Log saved (No GPS fix)");
     Serial.println(F("Stopped logging (no GPS fix acquired; tagged _NOFIX and excluded from auto-sync)."));
     // 3x Orange/Yellow = Stopped, saved with NO GPS fix
@@ -1497,9 +1544,15 @@ void loop() {
       SerialBT.write(buf, bytesRead);
     }
     
-    // Route to Flash (SD)
+    // Route to Flash (SD) with periodic 1-second flush to prevent data loss on sudden power-off
     if (isLogging && logFile) {
-      logFile.write(buf, bytesRead);
+      size_t written = logFile.write(buf, bytesRead);
+      bytesSinceLastFlush += written;
+      if (bytesSinceLastFlush > 0 && (millis() - lastLogFlushTime >= 1000)) {
+        logFile.flush();
+        bytesSinceLastFlush = 0;
+        lastLogFlushTime = millis();
+      }
     }
 
     // Route to Parser for internal state

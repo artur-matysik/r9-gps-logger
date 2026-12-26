@@ -8,7 +8,7 @@ The ESP32's tiny TCP send window (~5.8KB) cannot scale throughput across high-la
    * The phone hosts a Wi-Fi Hotspot.
    * ESP32 connects in pure STA mode, resolves phone IP via `WiFi.gatewayIP()`, and POSTs the file over local HTTP (`:8000/api/sessions/upload-raw?filename=...`).
    * Transfer speed: ~310 KB/s (~6 seconds for 2MB).
-   * `RelayServer` streams the payload to a `.tmp` file in persistent internal storage (`filesDir/pending_uploads/`), verifies `Content-Length`, and atomically renames it into the queue.
+   * `RelayServer` streams the payload to a `.tmp` file in persistent internal storage (`filesDir/pending_uploads/`), verifies `Content-Length`, and atomically renames it into the queue. Empty (`Content-Length: 0`) uploads are skipped cleanly with `200 OK` (`EMPTY_SKIPPED`) so 0-byte files never stall ESP32 sync loops.
    * Android **immediately returns `200 OK`** (`QUEUED`) to the ESP32 so it renames the file to `_SYNCED.txt` and finishes in seconds — allowing the user to switch off Wi-Fi / Hotspot right away without waiting on cellular coverage.
 2. **Asynchronous Background Forwarding (Android Phone $\rightarrow$ Homelab):**
    * `RelayService` runs a dedicated background queue worker that drains `filesDir/pending_uploads/` **newest-first** (timestamped `log_YYYYMMDD_...` descending).

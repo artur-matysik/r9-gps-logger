@@ -26,20 +26,21 @@ export interface TurnMetric {
   apexDistanceMeters: number; // Distance from actual apex to defined curb apex
   
   // Reference comparison (only populated if reference line exists)
+  refDurationMs?: number;
+  deltaDurationMs?: number;    // durationMs - refDurationMs (negative = faster/shorter than ref)
   refEntrySpeedKmH?: number;
   refMinSpeedKmH?: number;
   refExitSpeedKmH?: number;
   deltaEntrySpeedKmH?: number; // entrySpeed - refEntry
   deltaMinSpeedKmH?: number;   // minSpeed - refMin
   deltaExitSpeedKmH?: number;  // exitSpeed - refExit
-  guidanceAlerts?: string[];
 }
 
 function interpolateGateCrossing(
-  points: { lat: number; lng: number; speedKmH?: number; time?: Date }[],
+  points: { lat: number; lng: number; speedKmH?: number; time?: Date; timeMs?: number }[],
   gateLine: Feature<LineString>,
   startIndex: number = 1
-): { index: number; speedKmH: number; time?: Date } | null {
+): { index: number; speedKmH: number; time?: Date; timeMs?: number; lngLat: [number, number] } | null {
   for (let i = startIndex; i < points.length; i++) {
     const p1 = points[i - 1];
     const p2 = points[i];
@@ -61,7 +62,12 @@ function interpolateGateCrossing(
       if (p1.time && p2.time) {
         time = new Date(p1.time.getTime() + ratio * (p2.time.getTime() - p1.time.getTime()));
       }
-      return { index: i, speedKmH, time };
+      let timeMs: number | undefined;
+      if (typeof p1.timeMs === 'number' && typeof p2.timeMs === 'number') {
+        timeMs = p1.timeMs + ratio * (p2.timeMs - p1.timeMs);
+      }
+      const coords = ptInter.geometry.coordinates as [number, number];
+      return { index: i, speedKmH, time, timeMs, lngLat: coords };
     }
   }
   return null;
@@ -155,11 +161,40 @@ export function analyzeLapTurns(
       let refEntry = refEntryCross ? refEntryCross.speedKmH : null;
       let refExit = refExitCross ? refExitCross.speedKmH : null;
       let refMin: number | null = null;
+      let refDurationMs: number | null = null;
 
       if (refEntryCross && refExitCross && refExitCross.index >= refEntryCross.index) {
         const refTurnPts = refPts.slice(refEntryCross.index - 1, refExitCross.index + 1);
         if (refTurnPts.length > 0) {
           refMin = Math.min(...refTurnPts.map(p => p.speedKmH ?? 0));
+        }
+
+        if (typeof refEntryCross.timeMs === 'number' && typeof refExitCross.timeMs === 'number' && refExitCross.timeMs > refEntryCross.timeMs) {
+          refDurationMs = refExitCross.timeMs - refEntryCross.timeMs;
+        } else {
+          // Estimate duration from segment distances and speeds for legacy reference lines without timeMs
+          const segNodes: { lng: number; lat: number; speedKmH: number }[] = [
+            { lng: refEntryCross.lngLat[0], lat: refEntryCross.lngLat[1], speedKmH: refEntryCross.speedKmH },
+            ...refPts.slice(refEntryCross.index, refExitCross.index).map(p => ({
+              lng: p.lng,
+              lat: p.lat,
+              speedKmH: p.speedKmH ?? 0
+            })),
+            { lng: refExitCross.lngLat[0], lat: refExitCross.lngLat[1], speedKmH: refExitCross.speedKmH }
+          ];
+          let estMs = 0;
+          for (let k = 1; k < segNodes.length; k++) {
+            const a = segNodes[k - 1];
+            const b = segNodes[k];
+            const distM = turf.distance(turf.point([a.lng, a.lat]), turf.point([b.lng, b.lat]), { units: 'meters' });
+            const avgMsSpeed = ((a.speedKmH + b.speedKmH) / 2) / 3.6;
+            if (avgMsSpeed > 0.5 && distM > 0) {
+              estMs += (distM / avgMsSpeed) * 1000;
+            }
+          }
+          if (estMs > 0) {
+            refDurationMs = estMs;
+          }
         }
       }
 
@@ -182,6 +217,10 @@ export function analyzeLapTurns(
       if (refExit === null) refExit = findClosestRefSpeed(turn.exitGate.centerLngLat);
       if (refMin === null) refMin = findClosestRefSpeed(turn.apex.centerLngLat);
 
+      if (refDurationMs !== null && refDurationMs > 0 && durationMs > 0) {
+        metric.refDurationMs = refDurationMs;
+        metric.deltaDurationMs = durationMs - refDurationMs;
+      }
       if (refEntry > 0) {
         metric.refEntrySpeedKmH = refEntry;
         metric.deltaEntrySpeedKmH = entrySpeedKmH - refEntry;
@@ -194,17 +233,6 @@ export function analyzeLapTurns(
         metric.refExitSpeedKmH = refExit;
         metric.deltaExitSpeedKmH = exitSpeedKmH - refExit;
       }
-
-      // Generate coaching guidance messages (entry and exit speed only)
-      const alerts: string[] = [];
-      if (metric.deltaEntrySpeedKmH !== undefined && metric.deltaEntrySpeedKmH < -5) {
-        alerts.push(`Entry speed ${Math.abs(metric.deltaEntrySpeedKmH).toFixed(1)} km/h below reference`);
-      }
-      if (metric.deltaExitSpeedKmH !== undefined && metric.deltaExitSpeedKmH < -5) {
-        alerts.push(`Exit speed ${Math.abs(metric.deltaExitSpeedKmH).toFixed(1)} km/h below reference`);
-      }
-
-      metric.guidanceAlerts = alerts;
     }
 
     results.push(metric);

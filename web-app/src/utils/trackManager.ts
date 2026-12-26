@@ -40,6 +40,7 @@ export interface ReferencePoint {
   lng: number;
   speedKmH?: number;
   distanceMeters?: number;
+  timeMs?: number; // Elapsed milliseconds from start of reference lap
 }
 
 export interface ReferenceLine {
@@ -215,16 +216,22 @@ export async function fetchRemoteTracks(): Promise<SavedTrack[]> {
   return getSavedTracks();
 }
 
-export async function persistTracks(tracks: SavedTrack[]): Promise<void> {
+export async function persistTracks(tracks: SavedTrack[]): Promise<boolean> {
   localStorage.setItem(STORAGE_KEY, JSON.stringify(tracks));
   try {
-    await fetch(`${API_BASE}/tracks`, {
+    const res = await fetch(`${API_BASE}/tracks`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(tracks)
     });
+    if (!res.ok) {
+      console.error(`Failed to persist tracks to backend: HTTP ${res.status} ${res.statusText}`);
+      return false;
+    }
+    return true;
   } catch (e) {
-    // Ignore if backend unavailable
+    console.error('Failed to persist tracks to backend:', e);
+    return false;
   }
 }
 

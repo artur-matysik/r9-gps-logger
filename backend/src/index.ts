@@ -22,7 +22,7 @@ const PARSED_DIR = path.join(SESSIONS_DIR, 'parsed');
 
 app.use(cors());
 app.use(compression());
-app.use(express.json());
+app.use(express.json({ limit: '50mb' }));
 
 // Helper to read/write JSON
 const readJson = (file: string, defaultData: any = {}) => {
