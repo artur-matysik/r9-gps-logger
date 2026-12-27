@@ -8,7 +8,7 @@ React-based Progressive Web App (PWA) designed to visualize, parse, and analyze 
 
 * **Expanded Top Navigation & Compact Mobile-Friendly Header:**
   - **Laps:** Full-session GPS trajectory map, sector/turn overlays, and real-time synchronized ECharts speed curves.
-  - **Turns:** Dedicated cornering dashboard with dropdown turn selector, maximal available map auto-zoom tightly framing the corner, session-focused corner telemetry (turn time from entry to exit, entry speed, lowest speed $v_{\text{min}}$ / apex, exit speed), and clean lap-by-lap comparison table (lap, turn time, entry, slowest, exit).
+  - **Turns:** Dedicated cornering dashboard with dropdown turn selector, maximal available map auto-zoom tightly framing the corner, session-focused corner telemetry (turn time from entry to exit, max speed before turn, entry speed, lowest speed $v_{\text{min}}$ / apex, exit speed), and clean lap-by-lap comparison table (lap, turn time, max, entry, slowest, exit).
   - **Sectors:** Multi-sector split timing matrix, theoretical best lap calculation, and sector entry/exit/min/top speed analysis.
   - **Statistics & Config:** Overall rider and track aggregations, hardware configurations, and track management. Track editing and creation are initiated strictly through Config.
   - **Compact Header Controls:** Small icon upload button positioned between app title and track name; "Edit Track" removed from the main panel to streamline mobile and desktop viewport real estate.
@@ -28,14 +28,16 @@ React-based Progressive Web App (PWA) designed to visualize, parse, and analyze 
   - **Reference Line Management with Bike Separation & Fastest-Lap Default:** Store reference lines categorized by motorcycle (`bikeName`), automatically default to the fastest lap recorded on the track when no explicit reference line is saved, upload reference trajectories (JSON/CSV), designate any session lap as reference, or delete lines individually.
   - **Historical Session Recalculation & Mobile Track Editor:** Updating a track definition automatically recalculates lap counts and best lap times across all historical sessions on that track. On mobile screens, the Track Editor renders below the map with a Collapse/Expand toggle so the map remains unobstructed while dragging gates and apex pins.
   - **Track Export & Import:** In Config → Manage Tracks, the download button on each track saves its complete definition (start/finish gate, sectors, turns, reference lines, map offset) as `<Track_Name>.track.json`. **Import Track** loads such a file; if a track with the same ID or name already exists, you can overwrite it or import it as a copy.
+  - **Auto-Calibrate from GPS Logs:** In the Track Editor's **Auto** tab, automatically calibrate a pre-defined track against your current session, any logged session for that track, or randomly sampled regular laps across all riding days on that track (drift-aligned automatically, excluding pre/post laps). Performs global offset alignment, perpendicular gate/bearing centering, and inner-line apex snapping with instant Original vs. Calibrated map preview and one-tap revert—plus 0.5 m manual Map Offset Calibration in the S/F tab and gate widths up to 40 m.
 * **Lap & Sector Detection:** Powered by Turf.js geospatial math with sub-millisecond interpolated split times and Theoretical Best Lap calculation.
 * **Turn Cornering Analytics:**
-  - Turn time (elapsed time from entry gate to exit gate, shortest = best), Entry speed, Lowest / Apex speed ($v_{\text{min}}$), and Exit speed per corner.
+  - Turn time (elapsed time from entry gate to exit gate, shortest = best), Max speed before turn (peak straightaway approach speed from the previous turn's exit gate or S/F), Entry speed, Lowest / Apex speed ($v_{\text{min}}$), and Exit speed per corner.
   - Always displays color-coded deltas relative to the active reference line (`-0.123s`, `+9.9km/h`) in both the summary KPI cards and every cell of the Lap-by-Lap Turn Comparison table, with per-lap color badges matching the map, chart, and sidebar.
 * **Synchronized Telemetry Chart:** Apache ECharts speed-distance curve synced in real time with the map position marker.
 * **Display Options & Line Styling Customization:**
   - **Laps by Color:** Dynamically calculates distinct, vibrant colors across the 360° color wheel for any number of laps using golden angle distribution, matching map paths and chart curves 1:1.
   - **Remove Pit (Non-Riding) Time:** Automatically detects stationary pit stops or data breaks (configurable minimum moving speed, default 10 km/h) and collapses multi-minute flat gaps down to compact stint transitions, maximizing chart visibility for riding stints.
+  - **Auto-Align Session GPS Drift:** Automatically removes day-to-day rigid GPS ephemeris shift (up to 8 m) between your active session and reference line while preserving exact corner-by-corner racing-line differences for crisp visual line comparison.
   - **Trajectory Line Width:** Configurable rider GPS line thickness (1–10 px, default 4 px).
   - **Reference Line Styling:** Full customization of the ideal reference line on the satellite map:
     - **Color:** Color picker + hex input + quick swatches (Default white `#ffffff` for contrast against colorful lap lines, Cyan `#38bdf8`, Amber `#fbbf24`).

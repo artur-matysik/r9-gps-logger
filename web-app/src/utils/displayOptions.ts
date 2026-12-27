@@ -1,6 +1,7 @@
 export interface DisplayOptions {
   lapsByColor: boolean;
   removePitTime: boolean;
+  autoAlignSessionDrift: boolean; // Rigidly align cross-day GPS drift between session & reference line
   minMovingSpeedKmH: number;
   lineWidth: number;          // User trajectory line width (px)
   refLineWidth: number;       // Reference line width (px)
@@ -12,6 +13,7 @@ export interface DisplayOptions {
 export const DEFAULT_DISPLAY_OPTIONS: DisplayOptions = {
   lapsByColor: false,
   removePitTime: true,
+  autoAlignSessionDrift: true,
   minMovingSpeedKmH: 10,
   lineWidth: 4,
   refLineWidth: 3,
@@ -30,6 +32,7 @@ export function loadDisplayOptions(): DisplayOptions {
       return {
         lapsByColor: parsed.lapsByColor ?? DEFAULT_DISPLAY_OPTIONS.lapsByColor,
         removePitTime: parsed.removePitTime ?? DEFAULT_DISPLAY_OPTIONS.removePitTime,
+        autoAlignSessionDrift: parsed.autoAlignSessionDrift ?? DEFAULT_DISPLAY_OPTIONS.autoAlignSessionDrift,
         minMovingSpeedKmH: parsed.minMovingSpeedKmH ?? DEFAULT_DISPLAY_OPTIONS.minMovingSpeedKmH,
         lineWidth: parsed.lineWidth ?? DEFAULT_DISPLAY_OPTIONS.lineWidth,
         refLineWidth: parsed.refLineWidth ?? DEFAULT_DISPLAY_OPTIONS.refLineWidth,

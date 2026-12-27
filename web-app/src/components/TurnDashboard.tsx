@@ -136,6 +136,10 @@ export default function TurnDashboard({
       (best, p) => (!best || p.metric.durationMs < best.metric.durationMs ? p : best),
       null
     );
+  const bestMaxApproachPass = sessionTurnPasses.reduce<{ lapNumber: number; metric: TurnMetric } | null>(
+    (best, p) => (!best || p.metric.maxApproachSpeedKmH > best.metric.maxApproachSpeedKmH ? p : best),
+    null
+  );
   const bestEntryPass = sessionTurnPasses.reduce<{ lapNumber: number; metric: TurnMetric } | null>(
     (best, p) => (!best || p.metric.entrySpeedKmH > best.metric.entrySpeedKmH ? p : best),
     null
@@ -154,6 +158,7 @@ export default function TurnDashboard({
 
   // Displayed summary metrics: selected lap if chosen, otherwise session best for each KPI
   const summaryDurationMetric = selectedLapNumber !== null ? currentMetric : bestDurationPass?.metric;
+  const summaryMaxApproachMetric = selectedLapNumber !== null ? currentMetric : bestMaxApproachPass?.metric;
   const summaryEntryMetric = selectedLapNumber !== null ? currentMetric : bestEntryPass?.metric;
   const summaryLowestMetric = selectedLapNumber !== null ? currentMetric : bestLowestPass?.metric;
   const summaryExitMetric = selectedLapNumber !== null ? currentMetric : bestExitPass?.metric;
@@ -220,7 +225,7 @@ export default function TurnDashboard({
             </span>
           </div>
 
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+          <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
             {/* 1. Turn Time (Entry to Exit) */}
             <div className="bg-neutral-950 p-2.5 rounded-lg border border-emerald-500/30 bg-emerald-950/10">
               <div className="text-[10px] text-emerald-400 font-semibold uppercase flex items-center gap-1">
@@ -247,7 +252,25 @@ export default function TurnDashboard({
               </div>
             </div>
 
-            {/* 2. Entry Speed */}
+            {/* 2. Max Speed Before Turn */}
+            <div className="bg-neutral-950 p-2.5 rounded-lg border border-amber-500/30 bg-amber-950/10">
+              <div className="text-[10px] text-amber-400 font-semibold uppercase">Max Before</div>
+              <div className="text-xl font-mono font-bold text-amber-200 mt-0.5">
+                {summaryMaxApproachMetric ? `${summaryMaxApproachMetric.maxApproachSpeedKmH.toFixed(1)}` : '--'}
+                <span className="text-[10px] text-neutral-500 font-normal ml-1">km/h</span>
+              </div>
+              <div className="text-[10px] font-mono mt-1">
+                {summaryMaxApproachMetric && summaryMaxApproachMetric.deltaMaxApproachSpeedKmH !== undefined ? (
+                  <span className={summaryMaxApproachMetric.deltaMaxApproachSpeedKmH >= 0 ? 'text-emerald-400 font-semibold' : 'text-red-400 font-semibold'}>
+                    {formatSpeedDelta(summaryMaxApproachMetric.deltaMaxApproachSpeedKmH)} vs ref
+                  </span>
+                ) : (
+                  <span className="text-neutral-500 font-sans">Approach peak</span>
+                )}
+              </div>
+            </div>
+
+            {/* 3. Entry Speed */}
             <div className="bg-neutral-950 p-2.5 rounded-lg border border-neutral-800">
               <div className="text-[10px] text-cyan-400 font-semibold uppercase">Entry Speed</div>
               <div className="text-xl font-mono font-bold text-white mt-0.5">
@@ -325,6 +348,7 @@ export default function TurnDashboard({
                   <tr>
                     <th className="py-2 px-2.5">Lap</th>
                     <th className="py-2 px-2 text-right">Time</th>
+                    <th className="py-2 px-2 text-right">Max</th>
                     <th className="py-2 px-2 text-right">Entry</th>
                     <th className="py-2 px-2 text-right">Slowest</th>
                     <th className="py-2 px-2 text-right">Exit</th>
@@ -367,6 +391,14 @@ export default function TurnDashboard({
                           {metric.deltaDurationMs !== undefined && (
                             <div className={`text-[10px] ${metric.deltaDurationMs <= 0 ? 'text-emerald-400' : 'text-red-400'}`}>
                               {formatTimeDelta(metric.deltaDurationMs)}
+                            </div>
+                          )}
+                        </td>
+                        <td className="py-2 px-2 text-right text-amber-300">
+                          <div>{metric.maxApproachSpeedKmH.toFixed(1)}</div>
+                          {metric.deltaMaxApproachSpeedKmH !== undefined && (
+                            <div className={`text-[10px] ${metric.deltaMaxApproachSpeedKmH >= 0 ? 'text-emerald-400' : 'text-red-400'}`}>
+                              {formatSpeedDelta(metric.deltaMaxApproachSpeedKmH)}
                             </div>
                           )}
                         </td>

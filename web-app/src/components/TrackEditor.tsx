@@ -6,19 +6,23 @@ import type { Lap, GateDef } from '../utils/lapTimer';
 import { formatLapTime, generateGateLine, detectLaps } from '../utils/lapTimer';
 import type { SessionMeta } from '../utils/api';
 import { fetchSessionData } from '../utils/api';
-import { Compass, Route, FileCheck, Trash2, Plus, Upload, Crosshair, Trophy, Bike, Loader2, ChevronDown, ChevronUp } from 'lucide-react';
+import { calibrateTrackFromPoints } from '../utils/trackCalibrator';
+import type { CalibrationReport } from '../utils/trackCalibrator';
+import { alignSessionPointsToBase } from '../utils/sessionDriftAligner';
+import { Compass, Route, FileCheck, Trash2, Plus, Upload, Crosshair, Trophy, Bike, Loader2, ChevronDown, ChevronUp, Sparkles, RotateCcw, Eye } from 'lucide-react';
 
 interface TrackEditorProps {
   track: SavedTrack;
   activeLapPoints?: TrackPoint[];
+  sessionPoints?: TrackPoint[];
   selectedLap?: Lap | null;
   laps?: Lap[];
   allSessions?: SessionMeta[];
   activeBikeName?: string | null;
   activeBikeId?: string | null;
   isUpdating?: boolean;
-  activeTab: 'sf' | 'sectors' | 'turns' | 'refLine';
-  onTabChange: (tab: 'sf' | 'sectors' | 'turns' | 'refLine') => void;
+  activeTab: 'sf' | 'sectors' | 'turns' | 'refLine' | 'calibrate';
+  onTabChange: (tab: 'sf' | 'sectors' | 'turns' | 'refLine' | 'calibrate') => void;
   editingTarget: {
     type: 'startFinish' | 'sector' | 'turn';
     sectorId?: string;
@@ -39,6 +43,7 @@ interface TrackEditorProps {
 export default function TrackEditor({
   track,
   activeLapPoints = [],
+  sessionPoints = [],
   selectedLap,
   allSessions = [],
   activeBikeName = null,
@@ -70,7 +75,22 @@ export default function TrackEditor({
   const [fastestStatusMsg, setFastestStatusMsg] = useState<string>('');
   const [isMobileCollapsed, setIsMobileCollapsed] = useState<boolean>(false);
 
-  const NUDGE_STEP = 0.000009; // ~1 meter
+  // Calibration state
+  const [calibSource, setCalibSource] = useState<string>('current');
+  const [calibGlobalShift, setCalibGlobalShift] = useState<boolean>(true);
+  const [calibAlignGates, setCalibAlignGates] = useState<boolean>(true);
+  const [calibSnapApexes, setCalibSnapApexes] = useState<boolean>(true);
+  const [isCalibrating, setIsCalibrating] = useState<boolean>(false);
+  const [calibStatusMsg, setCalibStatusMsg] = useState<string>('');
+  const [calibReport, setCalibReport] = useState<CalibrationReport | null>(null);
+  const [preCalibTrack, setPreCalibTrack] = useState<SavedTrack | null>(null);
+  const [postCalibTrack, setPostCalibTrack] = useState<SavedTrack | null>(null);
+  const [calibPreviewMode, setCalibPreviewMode] = useState<'after' | 'before'>('after');
+  const [showCalibDetails, setShowCalibDetails] = useState<boolean>(false);
+
+  const NUDGE_METERS = 0.5;
+  const nudgeLatStep = NUDGE_METERS / 111320;
+  const nudgeLngStep = NUDGE_METERS / (111320 * Math.max(0.1, Math.cos(((track.startFinish.centerLngLat[1] || 0) * Math.PI) / 180)));
 
   // 1. S/F Changes
   const handleSFChange = (bearing: number, width: number, offsetLat: number, offsetLng: number) => {
@@ -432,6 +452,184 @@ export default function TrackEditor({
   const activeSector = track.sectors.find(s => s.id === selectedSectorId) || track.sectors[0];
   const activeTurn = track.turns.find(t => t.id === selectedTurnId) || track.turns[0];
 
+  // Sessions filtered strictly to this track (or untagged sessions only if none match yet)
+  const calibrationSessions = useMemo(() => {
+    const sorted = [...(allSessions || [])].sort(
+      (a, b) => new Date(b.start_time).getTime() - new Date(a.start_time).getTime()
+    );
+    const matched = sorted.filter(
+      s => s.track_name && s.track_name.toLowerCase() === track.name.toLowerCase()
+    );
+    const unassigned = sorted.filter(s => !s.track_name || !s.track_name.trim());
+    const relevant = matched.length > 0 ? matched : unassigned;
+    const uniqueDays = new Set(
+      matched.map(s => new Date(s.start_time).toISOString().slice(0, 10))
+    ).size;
+    return { matched, relevant, uniqueDays };
+  }, [allSessions, track.name]);
+
+  const handleRunCalibration = async () => {
+    try {
+      setIsCalibrating(true);
+      setCalibStatusMsg('Loading GPS telemetry...');
+
+      const pointsToUse = await loadCalibrationPoints(setCalibStatusMsg);
+
+      if (pointsToUse.length < 20) {
+        alert('Not enough GPS points available to calibrate. Load or select a session with recorded laps first.');
+        return;
+      }
+
+      setCalibStatusMsg('Computing optimal track alignment...');
+      const baseTrack = preCalibTrack && calibPreviewMode === 'before' ? preCalibTrack : track;
+      const result = calibrateTrackFromPoints(baseTrack, pointsToUse, {
+        globalShift: calibGlobalShift,
+        alignGates: calibAlignGates,
+        snapApexes: calibSnapApexes,
+      });
+
+      setPreCalibTrack(baseTrack);
+      setPostCalibTrack(result.calibratedTrack);
+      setCalibReport(result.report);
+      setCalibPreviewMode('after');
+      onChange(result.calibratedTrack);
+    } catch (err: any) {
+      console.error('Track calibration failed:', err);
+      alert(`Calibration failed: ${err?.message || err}`);
+    } finally {
+      setIsCalibrating(false);
+      setCalibStatusMsg('');
+    }
+  };
+
+  const handleToggleCalibPreview = (mode: 'before' | 'after') => {
+    setCalibPreviewMode(mode);
+    if (mode === 'before' && preCalibTrack) {
+      onChange(preCalibTrack);
+    } else if (mode === 'after' && postCalibTrack) {
+      onChange(postCalibTrack);
+    }
+  };
+
+  const handleRevertCalibration = () => {
+    if (preCalibTrack) {
+      onChange(preCalibTrack);
+    }
+    setPreCalibTrack(null);
+    setPostCalibTrack(null);
+    setCalibReport(null);
+    setCalibPreviewMode('after');
+  };
+
+  const extractRegularLapPoints = (rawPts: TrackPoint[], maxSampledLaps?: number): TrackPoint[] => {
+    if (rawPts.length < 20 || !track.startFinish?.centerLngLat) return rawPts;
+    const sfGate: GateDef = {
+      id: 'sf',
+      line: generateGateLine(
+        track.startFinish.centerLngLat,
+        track.startFinish.bearing,
+        track.startFinish.widthMeters
+      ),
+      bearing: track.startFinish.bearing,
+      widthMeters: track.startFinish.widthMeters,
+    };
+    const detected = detectLaps(rawPts, sfGate);
+    let regularLaps = detected.filter(
+      l => l.lapType === 'regular' && l.lapNumber > 0 && l.points.length > 5
+    );
+    // Randomly sample up to maxSampledLaps from this session when aggregating across many sessions/days
+    if (maxSampledLaps && regularLaps.length > maxSampledLaps) {
+      const shuffled = [...regularLaps];
+      for (let i = shuffled.length - 1; i > 0; i--) {
+        const j = Math.floor(Math.random() * (i + 1));
+        [shuffled[i], shuffled[j]] = [shuffled[j], shuffled[i]];
+      }
+      regularLaps = shuffled
+        .slice(0, maxSampledLaps)
+        .sort((a, b) => a.startTime.getTime() - b.startTime.getTime());
+    }
+    const regularPts = regularLaps.flatMap(l => l.points);
+    // Fallback to raw points only when 0 regular laps are detected (e.g. uncalibrated S/F gate)
+    return regularPts.length >= 20 ? regularPts : rawPts;
+  };
+
+  const loadCalibrationPoints = async (setStatus: (msg: string) => void): Promise<TrackPoint[]> => {
+    let pointsToUse: TrackPoint[] = [];
+    if (calibSource === 'current') {
+      let raw = sessionPoints.length >= 20 ? sessionPoints : activeLapPoints;
+      if (raw.length < 20 && calibrationSessions.relevant.length > 0) {
+        const latest = calibrationSessions.relevant[0];
+        setStatus(`Fetching ${latest.original_filename || latest.id}...`);
+        raw = await fetchSessionData(latest.id);
+      }
+      pointsToUse = extractRegularLapPoints(raw);
+    } else if (calibSource === 'all_track') {
+      // Group matched sessions by day and pick round-robin across ALL days (up to 10 sessions)
+      // so every riding day is represented, then randomly sample up to 3 regular laps per session.
+      const byDay = new Map<string, SessionMeta[]>();
+      for (const s of calibrationSessions.matched) {
+        const dayKey = new Date(s.start_time).toISOString().slice(0, 10);
+        const list = byDay.get(dayKey) || [];
+        list.push(s);
+        byDay.set(dayKey, list);
+      }
+      // Shuffle sessions within each day (keeping the newest session on the newest day as canonical base)
+      const dayKeys = Array.from(byDay.keys()).sort((a, b) => b.localeCompare(a));
+      const dayBuckets = dayKeys.map((key, dayIdx) => {
+        const list = [...(byDay.get(key) || [])];
+        if (dayIdx > 0 || list.length > 1) {
+          const startAt = dayIdx === 0 ? 1 : 0;
+          for (let i = list.length - 1; i > startAt; i--) {
+            const j = startAt + Math.floor(Math.random() * (i - startAt + 1));
+            [list[i], list[j]] = [list[j], list[i]];
+          }
+        }
+        return list;
+      });
+
+      const MAX_SESSIONS = 10;
+      const selectedSessions: SessionMeta[] = [];
+      let round = 0;
+      while (selectedSessions.length < MAX_SESSIONS) {
+        let addedAny = false;
+        for (const bucket of dayBuckets) {
+          if (round < bucket.length && selectedSessions.length < MAX_SESSIONS) {
+            selectedSessions.push(bucket[round]);
+            addedAny = true;
+          }
+        }
+        if (!addedAny) break;
+        round++;
+      }
+
+      const sessionChunks: { startMs: number; pts: TrackPoint[] }[] = [];
+      let baseSessionPts: TrackPoint[] | null = null;
+      for (let i = 0; i < selectedSessions.length; i++) {
+        setStatus(`Fetching & aligning session ${i + 1}/${selectedSessions.length}...`);
+        const rawPts = await fetchSessionData(selectedSessions[i].id);
+        const pts = extractRegularLapPoints(rawPts, 3);
+        if (pts.length === 0) continue;
+        const startMs = new Date(selectedSessions[i].start_time).getTime();
+        if (!baseSessionPts) {
+          baseSessionPts = pts;
+          sessionChunks.push({ startMs, pts });
+        } else {
+          const alignedPts = alignSessionPointsToBase(baseSessionPts, pts, 8);
+          sessionChunks.push({ startMs, pts: alignedPts });
+        }
+      }
+      sessionChunks.sort((a, b) => a.startMs - b.startMs);
+      for (const chunk of sessionChunks) {
+        pointsToUse.push(...chunk.pts);
+      }
+    } else {
+      setStatus('Fetching selected session...');
+      const raw = await fetchSessionData(calibSource);
+      pointsToUse = extractRegularLapPoints(raw);
+    }
+    return pointsToUse;
+  };
+
 
   return (
     <div className="w-full md:absolute md:top-4 md:right-4 md:w-84 bg-neutral-900 md:border md:border-neutral-700 md:rounded-xl md:shadow-2xl p-3 md:p-4 text-white z-20 md:backdrop-blur-md md:bg-opacity-95 flex flex-col md:max-h-[85vh] overflow-hidden">
@@ -457,7 +655,7 @@ export default function TrackEditor({
 
       <div className={`${isMobileCollapsed ? 'hidden md:flex' : 'flex'} flex-col flex-1 min-h-0 overflow-hidden`}>
       {/* Tabs */}
-      <div className="grid grid-cols-4 gap-1 p-1 bg-neutral-950 rounded-lg my-3 border border-neutral-800 text-[11px] font-semibold">
+      <div className="grid grid-cols-5 gap-1 p-1 bg-neutral-950 rounded-lg my-3 border border-neutral-800 text-[10px] font-semibold">
         <button
           onClick={() => {
             onTabChange('sf');
@@ -474,7 +672,7 @@ export default function TrackEditor({
           }}
           className={`py-1.5 rounded transition-colors text-center ${activeTab === 'sectors' ? 'bg-amber-600 text-white shadow' : 'text-neutral-400 hover:text-white'}`}
         >
-          Sectors ({track.sectors.length > 0 ? track.sectors.length + 1 : 1})
+          Sec ({track.sectors.length > 0 ? track.sectors.length + 1 : 1})
         </button>
         <button
           onClick={() => {
@@ -489,7 +687,15 @@ export default function TrackEditor({
           onClick={() => onTabChange('refLine')}
           className={`py-1.5 rounded transition-colors text-center ${activeTab === 'refLine' ? 'bg-sky-600 text-white shadow' : 'text-neutral-400 hover:text-white'}`}
         >
-          Ref Line
+          Ref
+        </button>
+        <button
+          onClick={() => onTabChange('calibrate')}
+          className={`py-1.5 rounded transition-colors text-center flex items-center justify-center gap-0.5 ${activeTab === 'calibrate' ? 'bg-fuchsia-600 text-white shadow' : 'text-fuchsia-300/80 hover:text-white'}`}
+          title="Auto-Calibrate from GPS Logs"
+        >
+          <Sparkles className="w-3 h-3 flex-shrink-0" />
+          <span>Auto</span>
         </button>
       </div>
 
@@ -517,33 +723,52 @@ export default function TrackEditor({
                 <span className="text-emerald-400 font-mono font-bold">{track.startFinish.widthMeters}m</span>
               </label>
               <input 
-                type="range" min="5" max="30" value={track.startFinish.widthMeters}
+                type="range" min="5" max="40" value={track.startFinish.widthMeters}
                 onChange={(e) => handleSFChange(track.startFinish.bearing, parseInt(e.target.value), currentOffsetLat, currentOffsetLng)}
                 className="w-full h-1.5 bg-neutral-700 rounded-lg appearance-none cursor-pointer accent-emerald-500"
               />
             </div>
 
-            <div className="bg-neutral-950 p-3 rounded-lg border border-neutral-800">
-              <label className="text-neutral-400 mb-2 block text-center font-medium">
-                Map Offset Calibration
-              </label>
+            <div className="bg-neutral-950 p-3 rounded-lg border border-neutral-800 space-y-2">
+              <div className="flex items-center justify-between">
+                <label className="text-neutral-400 font-medium">
+                  Map Offset Calibration (0.5m)
+                </label>
+                {(Math.abs(currentOffsetLat) > 1e-7 || Math.abs(currentOffsetLng) > 1e-7) && (
+                  <button
+                    type="button"
+                    onClick={() => handleSFChange(track.startFinish.bearing, track.startFinish.widthMeters, 0, 0)}
+                    className="text-[10px] text-rose-400 hover:text-rose-300 font-semibold"
+                  >
+                    Reset
+                  </button>
+                )}
+              </div>
+              <div className="text-center font-mono text-[10px] text-emerald-400">
+                {(() => {
+                  const refLat = track.startFinish.centerLngLat[1] || 0;
+                  const nM = currentOffsetLat * 111320;
+                  const eM = currentOffsetLng * 111320 * Math.cos((refLat * Math.PI) / 180);
+                  return `${eM >= 0 ? '+' : ''}${eM.toFixed(1)}m E, ${nM >= 0 ? '+' : ''}${nM.toFixed(1)}m N`;
+                })()}
+              </div>
               <div className="flex flex-col items-center gap-1">
                 <button 
-                  onClick={() => handleSFChange(track.startFinish.bearing, track.startFinish.widthMeters, currentOffsetLat + NUDGE_STEP, currentOffsetLng)}
+                  onClick={() => handleSFChange(track.startFinish.bearing, track.startFinish.widthMeters, currentOffsetLat + nudgeLatStep, currentOffsetLng)}
                   className="bg-neutral-800 hover:bg-neutral-700 px-3 py-1 rounded font-bold"
                 >↑</button>
                 <div className="flex gap-4">
                   <button 
-                    onClick={() => handleSFChange(track.startFinish.bearing, track.startFinish.widthMeters, currentOffsetLat, currentOffsetLng - NUDGE_STEP)}
+                    onClick={() => handleSFChange(track.startFinish.bearing, track.startFinish.widthMeters, currentOffsetLat, currentOffsetLng - nudgeLngStep)}
                     className="bg-neutral-800 hover:bg-neutral-700 px-3 py-1 rounded font-bold"
                   >←</button>
                   <button 
-                    onClick={() => handleSFChange(track.startFinish.bearing, track.startFinish.widthMeters, currentOffsetLat, currentOffsetLng + NUDGE_STEP)}
+                    onClick={() => handleSFChange(track.startFinish.bearing, track.startFinish.widthMeters, currentOffsetLat, currentOffsetLng + nudgeLngStep)}
                     className="bg-neutral-800 hover:bg-neutral-700 px-3 py-1 rounded font-bold"
                   >→</button>
                 </div>
                 <button 
-                  onClick={() => handleSFChange(track.startFinish.bearing, track.startFinish.widthMeters, currentOffsetLat - NUDGE_STEP, currentOffsetLng)}
+                  onClick={() => handleSFChange(track.startFinish.bearing, track.startFinish.widthMeters, currentOffsetLat - nudgeLatStep, currentOffsetLng)}
                   className="bg-neutral-800 hover:bg-neutral-700 px-3 py-1 rounded font-bold"
                 >↓</button>
               </div>
@@ -853,7 +1078,7 @@ export default function TrackEditor({
                             <span className="text-cyan-400 font-mono">{activeTurn.entryGate.widthMeters}m</span>
                           </label>
                           <input 
-                            type="range" min="5" max="30" value={activeTurn.entryGate.widthMeters}
+                            type="range" min="5" max="40" value={activeTurn.entryGate.widthMeters}
                             onChange={(e) => handleUpdateTurn(activeTurn.id, {
                               entryGate: { ...activeTurn.entryGate, widthMeters: parseInt(e.target.value) }
                             })}
@@ -899,7 +1124,7 @@ export default function TrackEditor({
                             <span className="text-orange-400 font-mono">{activeTurn.exitGate.widthMeters}m</span>
                           </label>
                           <input 
-                            type="range" min="5" max="30" value={activeTurn.exitGate.widthMeters}
+                            type="range" min="5" max="40" value={activeTurn.exitGate.widthMeters}
                             onChange={(e) => handleUpdateTurn(activeTurn.id, {
                               exitGate: { ...activeTurn.exitGate, widthMeters: parseInt(e.target.value) }
                             })}
@@ -1187,6 +1412,211 @@ export default function TrackEditor({
                 <Upload className="w-3.5 h-3.5" /> Import File (.json, .csv)
               </button>
             </div>
+          </div>
+        )}
+
+        {/* TAB 5: AUTO-CALIBRATE */}
+        {activeTab === 'calibrate' && (
+          <div className="space-y-3">
+            <div className="bg-fuchsia-950/30 border border-fuchsia-700/40 rounded-lg p-2.5 text-[11px] text-neutral-300 leading-relaxed">
+              Automatically aligns your track definition to recorded GPS logs—fixing satellite tile offsets, crooked gate bearings, and off-curb apex pins. Works offline with zero API cost.
+            </div>
+
+            {/* Source Session Selector */}
+            <div className="bg-neutral-950 p-2.5 rounded-lg border border-neutral-800 space-y-1.5">
+              <label className="text-[11px] font-semibold text-neutral-300 block">
+                GPS Log Source
+              </label>
+              <select
+                value={calibSource}
+                onChange={(e) => setCalibSource(e.target.value)}
+                disabled={isCalibrating}
+                className="w-full bg-neutral-900 border border-neutral-700 rounded-md px-2 py-1.5 text-xs text-white focus:outline-none focus:border-fuchsia-500"
+              >
+                <option value="current">
+                  Current Loaded Session ({sessionPoints.length > 0 ? `${sessionPoints.length} pts` : 'fallback to latest'})
+                </option>
+                {calibrationSessions.matched.length >= 2 && (
+                  <option value="all_track">
+                    All {track.name} Sessions (sampled across {calibrationSessions.uniqueDays} {calibrationSessions.uniqueDays === 1 ? 'day' : 'days'})
+                  </option>
+                )}
+                {calibrationSessions.relevant.map(s => {
+                  const dt = new Date(s.start_time).toLocaleDateString();
+                  const lapTxt = s.best_lap_time ? ` • ${formatLapTime(s.best_lap_time)}` : '';
+                  return (
+                    <option key={s.id} value={s.id}>
+                      {dt}{lapTxt} ({s.original_filename || s.id.slice(0, 8)})
+                    </option>
+                  );
+                })}
+              </select>
+            </div>
+
+            {/* Calibration Options */}
+            <div className="bg-neutral-950 p-2.5 rounded-lg border border-neutral-800 space-y-2">
+              <div className="text-[11px] font-semibold text-neutral-300">Alignment Steps</div>
+              <label className="flex items-start gap-2 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={calibGlobalShift}
+                  onChange={(e) => setCalibGlobalShift(e.target.checked)}
+                  className="mt-0.5 accent-fuchsia-500"
+                />
+                <div>
+                  <div className="text-xs font-medium text-neutral-200">Global Offset Alignment</div>
+                  <div className="text-[10px] text-neutral-400">Fixes uniform satellite-to-GPS shift across the circuit</div>
+                </div>
+              </label>
+              <label className="flex items-start gap-2 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={calibAlignGates}
+                  onChange={(e) => setCalibAlignGates(e.target.checked)}
+                  className="mt-0.5 accent-fuchsia-500"
+                />
+                <div>
+                  <div className="text-xs font-medium text-neutral-200">Align Gates &amp; Bearings</div>
+                  <div className="text-[10px] text-neutral-400">Centers S/F &amp; turn gates perpendicular to racing line</div>
+                </div>
+              </label>
+              <label className="flex items-start gap-2 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={calibSnapApexes}
+                  onChange={(e) => setCalibSnapApexes(e.target.checked)}
+                  className="mt-0.5 accent-fuchsia-500"
+                />
+                <div>
+                  <div className="text-xs font-medium text-neutral-200">Snap Apexes to Inner Line</div>
+                  <div className="text-[10px] text-neutral-400">Moves apex pins to tightest inner cornering envelope</div>
+                </div>
+              </label>
+            </div>
+
+            {/* Run Button */}
+            <button
+              type="button"
+              disabled={isCalibrating || (!calibGlobalShift && !calibAlignGates && !calibSnapApexes)}
+              onClick={handleRunCalibration}
+              className="w-full flex items-center justify-center gap-2 bg-gradient-to-r from-fuchsia-600 to-purple-600 hover:from-fuchsia-500 hover:to-purple-500 disabled:opacity-50 text-white py-2.5 rounded-lg font-bold text-xs shadow-lg shadow-fuchsia-900/30 transition-all"
+            >
+              {isCalibrating ? (
+                <>
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                  <span>{calibStatusMsg || 'Calibrating...'}</span>
+                </>
+              ) : (
+                <>
+                  <Sparkles className="w-4 h-4" />
+                  <span>{calibReport ? 'Re-Run Auto-Calibration' : 'Auto-Calibrate Track'}</span>
+                </>
+              )}
+            </button>
+
+            {/* Results & Before/After Preview */}
+            {calibReport && (
+              <div className="bg-neutral-950 p-3 rounded-lg border border-fuchsia-500/40 space-y-2.5">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-bold text-fuchsia-300 flex items-center gap-1.5">
+                    <Eye className="w-3.5 h-3.5" /> Calibration Preview
+                  </span>
+                  <button
+                    type="button"
+                    onClick={handleRevertCalibration}
+                    className="flex items-center gap-1 text-[10px] px-2 py-0.5 rounded bg-neutral-800 hover:bg-neutral-700 text-neutral-300 border border-neutral-700"
+                  >
+                    <RotateCcw className="w-3 h-3" /> Revert
+                  </button>
+                </div>
+
+                {/* Before / After Toggle */}
+                <div className="grid grid-cols-2 gap-1 p-1 bg-neutral-900 rounded border border-neutral-800 text-[11px] font-semibold">
+                  <button
+                    type="button"
+                    onClick={() => handleToggleCalibPreview('before')}
+                    className={`py-1 rounded transition-colors ${calibPreviewMode === 'before' ? 'bg-neutral-700 text-white' : 'text-neutral-400 hover:text-white'}`}
+                  >
+                    Original
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleToggleCalibPreview('after')}
+                    className={`py-1 rounded transition-colors ${calibPreviewMode === 'after' ? 'bg-fuchsia-600 text-white' : 'text-neutral-400 hover:text-white'}`}
+                  >
+                    Calibrated
+                  </button>
+                </div>
+
+                {/* KPI Summary Grid */}
+                <div className="grid grid-cols-2 gap-1.5 text-[11px]">
+                  <div className="bg-neutral-900/90 p-2 rounded border border-neutral-800">
+                    <div className="text-[10px] text-neutral-400">Global Shift</div>
+                    <div className="font-mono font-bold text-white">
+                      {calibReport.globalShiftMeters.toFixed(1)}m {calibReport.globalShiftMeters > 0.05 ? calibReport.globalShiftCompass : ''}
+                    </div>
+                  </div>
+                  <div className="bg-neutral-900/90 p-2 rounded border border-neutral-800">
+                    <div className="text-[10px] text-neutral-400">S/F Gate</div>
+                    <div className="font-mono font-bold text-emerald-400">
+                      {calibReport.sfAligned ? `${calibReport.sfShiftMeters.toFixed(1)}m • ${calibReport.sfNewBearing}°` : 'Unchanged'}
+                    </div>
+                  </div>
+                  <div className="bg-neutral-900/90 p-2 rounded border border-neutral-800">
+                    <div className="text-[10px] text-neutral-400">Turns Refined</div>
+                    <div className="font-mono font-bold text-purple-300">
+                      {calibReport.turnsAligned} / {calibReport.turnsTotal}
+                    </div>
+                  </div>
+                  <div className="bg-neutral-900/90 p-2 rounded border border-neutral-800">
+                    <div className="text-[10px] text-neutral-400">Laps Detected</div>
+                    <div className={`font-mono font-bold ${calibReport.lapsAfter > calibReport.lapsBefore ? 'text-emerald-400' : 'text-neutral-200'}`}>
+                      {calibReport.lapsBefore} → {calibReport.lapsAfter}
+                    </div>
+                  </div>
+                </div>
+
+                {/* Expandable Per-Turn Details */}
+                {calibReport.perTurnDetails.length > 0 && (
+                  <div>
+                    <button
+                      type="button"
+                      onClick={() => setShowCalibDetails(prev => !prev)}
+                      className="w-full flex items-center justify-between text-[11px] text-neutral-400 hover:text-neutral-200 py-1"
+                    >
+                      <span>Per-Turn Breakdown ({calibReport.perTurnDetails.length})</span>
+                      {showCalibDetails ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
+                    </button>
+                    {showCalibDetails && (
+                      <div className="mt-1 space-y-1 max-h-44 overflow-y-auto pr-0.5">
+                        {calibReport.perTurnDetails.map(d => (
+                          <button
+                            key={d.turnId}
+                            type="button"
+                            onClick={() => {
+                              setSelectedTurnId(d.turnId);
+                              onEditingTargetChange({ type: 'turn', turnId: d.turnId, element: 'apex' });
+                            }}
+                            className="w-full flex items-center justify-between px-2 py-1 rounded bg-neutral-900 hover:bg-neutral-800 border border-neutral-800 text-left text-[10px]"
+                          >
+                            <span className="font-semibold text-neutral-200 truncate">
+                              T{d.turnNumber} {d.aligned ? '' : '(global only)'}
+                            </span>
+                            <span className="font-mono text-neutral-400 flex-shrink-0 ml-2">
+                              {d.passCount}p • A:{d.apexShiftMeters.toFixed(1)}m
+                            </span>
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                <p className="text-[10px] text-neutral-400 italic text-center">
+                  Inspect on map, switch to Turns to fine-tune, or tap {isUpdating ? 'Update Track' : 'Save Track'} below to apply.
+                </p>
+              </div>
+            )}
           </div>
         )}
 

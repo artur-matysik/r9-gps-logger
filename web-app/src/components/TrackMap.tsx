@@ -79,9 +79,12 @@ const MapOverlays = ({
   const [overlays, setOverlays] = useState<(google.maps.Polyline | google.maps.Marker)[]>([]);
   const [marker, setMarker] = useState<google.maps.Marker | null>(null);
   const lastFocusKeyRef = useRef<string | number | undefined>(undefined);
+  const hasFittedPointsRef = useRef<boolean>(false);
 
   const offsetLat = mapOffset?.lat || 0;
   const offsetLng = mapOffset?.lng || 0;
+  const toVisual = (lat: number, lng: number) => ({ lat: lat + offsetLat, lng: lng + offsetLng });
+  const fromVisual = (lat: number, lng: number) => ({ lat: lat - offsetLat, lng: lng - offsetLng });
 
   useEffect(() => {
     if (!map) return;
@@ -92,16 +95,17 @@ const MapOverlays = ({
     return () => window.removeEventListener('resize', handleResize);
   }, [map]);
 
-  // Fit bounds strictly when focusKey, activeTab, selectedTurnId, selectedSectorNumber, or points change.
-  // While actively editing a track (placing/dragging S/F or turn gates/apex), never re-fit just because
-  // `points` re-computed from processLaps() — only re-fit if focusKey explicitly changed.
+  // Fit bounds only when focusKey explicitly changes (or on first data load),
+  // preserving zoom and pan when switching sessions within the same track or editing.
   useEffect(() => {
     if (!map) return;
 
-    if (isEditing && lastFocusKeyRef.current === focusKey) {
+    const hasData = points.length > 0 || !!gateDef;
+    if (lastFocusKeyRef.current === focusKey && (isEditing || hasFittedPointsRef.current || !hasData)) {
       return;
     }
     lastFocusKeyRef.current = focusKey;
+    if (hasData) hasFittedPointsRef.current = true;
 
     const isMobile = typeof window !== 'undefined' && window.innerWidth < 768;
 
@@ -110,13 +114,13 @@ const MapOverlays = ({
       if (turn && (isEditing || turn.enabled !== false) && turn.entryGate && turn.exitGate) {
         const bounds = new google.maps.LatLngBounds();
         const eGeom = generateGateLine(turn.entryGate.centerLngLat, turn.entryGate.bearing, turn.entryGate.widthMeters);
-        eGeom.geometry.coordinates.forEach(c => bounds.extend({ lat: c[1] + offsetLat, lng: c[0] + offsetLng }));
+        eGeom.geometry.coordinates.forEach(c => bounds.extend(toVisual(c[1], c[0])));
 
         const xGeom = generateGateLine(turn.exitGate.centerLngLat, turn.exitGate.bearing, turn.exitGate.widthMeters);
-        xGeom.geometry.coordinates.forEach(c => bounds.extend({ lat: c[1] + offsetLat, lng: c[0] + offsetLng }));
+        xGeom.geometry.coordinates.forEach(c => bounds.extend(toVisual(c[1], c[0])));
 
         if (turn.apex && turn.apex.centerLngLat) {
-          bounds.extend({ lat: turn.apex.centerLngLat[1] + offsetLat, lng: turn.apex.centerLngLat[0] + offsetLng });
+          bounds.extend(toVisual(turn.apex.centerLngLat[1], turn.apex.centerLngLat[0]));
         }
 
         const turnPadding = isMobile ? { top: 25, right: 10, bottom: 10, left: 10 } : 20;
@@ -158,9 +162,9 @@ const MapOverlays = ({
       if (startG && endG) {
         const bounds = new google.maps.LatLngBounds();
         const sGeom = generateGateLine(startG.centerLngLat, startG.bearing, startG.widthMeters);
-        sGeom.geometry.coordinates.forEach(c => bounds.extend({ lat: c[1] + offsetLat, lng: c[0] + offsetLng }));
+        sGeom.geometry.coordinates.forEach(c => bounds.extend(toVisual(c[1], c[0])));
         const eGeom = generateGateLine(endG.centerLngLat, endG.bearing, endG.widthMeters);
-        eGeom.geometry.coordinates.forEach(c => bounds.extend({ lat: c[1] + offsetLat, lng: c[0] + offsetLng }));
+        eGeom.geometry.coordinates.forEach(c => bounds.extend(toVisual(c[1], c[0])));
 
         const midPt = turf.midpoint(turf.point(startG.centerLngLat), turf.point(endG.centerLngLat));
         const maxDist = turf.distance(turf.point(startG.centerLngLat), turf.point(endG.centerLngLat), { units: 'meters' }) * 0.75 + 50;
@@ -168,7 +172,7 @@ const MapOverlays = ({
         points.forEach(p => {
           const d = turf.distance(midPt, turf.point([p.lng, p.lat]), { units: 'meters' });
           if (d <= maxDist) {
-            bounds.extend({ lat: p.lat + offsetLat, lng: p.lng + offsetLng });
+            bounds.extend(toVisual(p.lat, p.lng));
           }
         });
 
@@ -195,11 +199,11 @@ const MapOverlays = ({
         if (distKm > 5) {
           if (turns.length > 0) {
             const bounds = new google.maps.LatLngBounds();
-            gateDef.line.geometry.coordinates.forEach(c => bounds.extend({ lat: c[1] + offsetLat, lng: c[0] + offsetLng }));
+            gateDef.line.geometry.coordinates.forEach(c => bounds.extend(toVisual(c[1], c[0])));
             turns.forEach(t => {
-              if (t.entryGate?.centerLngLat) bounds.extend({ lat: t.entryGate.centerLngLat[1] + offsetLat, lng: t.entryGate.centerLngLat[0] + offsetLng });
-              if (t.exitGate?.centerLngLat) bounds.extend({ lat: t.exitGate.centerLngLat[1] + offsetLat, lng: t.exitGate.centerLngLat[0] + offsetLng });
-              if (t.apex?.centerLngLat) bounds.extend({ lat: t.apex.centerLngLat[1] + offsetLat, lng: t.apex.centerLngLat[0] + offsetLng });
+              if (t.entryGate?.centerLngLat) bounds.extend(toVisual(t.entryGate.centerLngLat[1], t.entryGate.centerLngLat[0]));
+              if (t.exitGate?.centerLngLat) bounds.extend(toVisual(t.exitGate.centerLngLat[1], t.exitGate.centerLngLat[0]));
+              if (t.apex?.centerLngLat) bounds.extend(toVisual(t.apex.centerLngLat[1], t.apex.centerLngLat[0]));
             });
             const trackPadding = isMobile ? { top: 65, right: 20, bottom: 20, left: 20 } : 60;
             google.maps.event.trigger(map, 'resize');
@@ -207,7 +211,7 @@ const MapOverlays = ({
           } else {
             const c = gateDef.line.geometry.coordinates[0];
             google.maps.event.trigger(map, 'resize');
-            map.setCenter({ lat: c[1] + offsetLat, lng: c[0] + offsetLng });
+            map.setCenter(toVisual(c[1], c[0]));
             map.setZoom(16);
           }
           return;
@@ -215,7 +219,7 @@ const MapOverlays = ({
       }
 
       const bounds = new google.maps.LatLngBounds();
-      points.forEach(p => bounds.extend({ lat: p.lat + offsetLat, lng: p.lng + offsetLng }));
+      points.forEach(p => bounds.extend(toVisual(p.lat, p.lng)));
       const lapPadding = isMobile ? { top: 65, right: 20, bottom: 20, left: 20 } : 40;
       google.maps.event.trigger(map, 'resize');
       map.fitBounds(bounds, lapPadding);
@@ -229,7 +233,7 @@ const MapOverlays = ({
     } else if (gateDef) {
       const c = gateDef.line.geometry.coordinates[0];
       google.maps.event.trigger(map, 'resize');
-      map.setCenter({ lat: c[1] + offsetLat, lng: c[0] + offsetLng });
+      map.setCenter(toVisual(c[1], c[0]));
       map.setZoom(16);
     }
   }, [map, focusKey, activeTab, selectedTurnId, selectedSectorNumber, points, isEditing]);
@@ -241,7 +245,7 @@ const MapOverlays = ({
     if (highlightLine) highlightLine.setMap(null);
     lapPolylines.forEach(p => p.setMap(null));
 
-    const path = points.map(p => ({ lat: p.lat + offsetLat, lng: p.lng + offsetLng }));
+    const path = points.map(p => toVisual(p.lat, p.lng));
     if (path.length === 0) return;
     
     const selectedLapObj = selectedLapNumber !== null ? laps.find(l => l.lapNumber === selectedLapNumber) : null;
@@ -277,7 +281,7 @@ const MapOverlays = ({
 
       // Overlay each detected lap with its distinct color
       laps.forEach(lap => {
-        const lapPath = lap.points.map(p => ({ lat: p.lat + offsetLat, lng: p.lng + offsetLng }));
+        const lapPath = lap.points.map(p => toVisual(p.lat, p.lng));
         if (lapPath.length > 1) {
           const poly = new google.maps.Polyline({
             path: lapPath,
@@ -315,7 +319,7 @@ const MapOverlays = ({
     if (refLinePoly) refLinePoly.setMap(null);
 
     if (referenceLine && referenceLine.points && referenceLine.points.length > 1) {
-      const refPath = referenceLine.points.map(p => ({ lat: p.lat + offsetLat, lng: p.lng + offsetLng }));
+      const refPath = referenceLine.points.map(p => toVisual(p.lat, p.lng));
       const isDashed = refLineStyle === 'dashed';
       const color = refLineColor || '#ffffff';
       const opacity = typeof refLineOpacity === 'number' ? refLineOpacity : 0.9;
@@ -355,7 +359,7 @@ const MapOverlays = ({
     const drawGate = (centerLngLat: [number, number], bearing: number, widthMeters: number, color: string, labelText?: string, isDraggable?: boolean, onDragEnd?: (lat: number, lng: number) => void) => {
       const gateLineGeom = generateGateLine(centerLngLat, bearing, widthMeters);
       const coords = gateLineGeom.geometry.coordinates;
-      const path = coords.map(c => ({ lat: c[1] + offsetLat, lng: c[0] + offsetLng }));
+      const path = coords.map(c => toVisual(c[1], c[0]));
 
       const poly = new google.maps.Polyline({
         path,
@@ -373,8 +377,8 @@ const MapOverlays = ({
       const arrowDest = turf.destination(centerPos, 12, bearing, { units: 'meters' });
       const arrowLine = new google.maps.Polyline({
         path: [
-          { lat: centerPos.geometry.coordinates[1] + offsetLat, lng: centerPos.geometry.coordinates[0] + offsetLng },
-          { lat: arrowDest.geometry.coordinates[1] + offsetLat, lng: arrowDest.geometry.coordinates[0] + offsetLng }
+          toVisual(centerPos.geometry.coordinates[1], centerPos.geometry.coordinates[0]),
+          toVisual(arrowDest.geometry.coordinates[1], arrowDest.geometry.coordinates[0])
         ],
         geodesic: true,
         strokeColor: color,
@@ -387,7 +391,7 @@ const MapOverlays = ({
       newItems.push(arrowLine);
 
       // Marker badge / handle
-      const markerPos = { lat: centerPos.geometry.coordinates[1] + offsetLat, lng: centerPos.geometry.coordinates[0] + offsetLng };
+      const markerPos = toVisual(centerPos.geometry.coordinates[1], centerPos.geometry.coordinates[0]);
       const m = new google.maps.Marker({
         position: markerPos,
         map,
@@ -407,7 +411,10 @@ const MapOverlays = ({
 
       if (isDraggable && onDragEnd) {
         m.addListener('dragend', (e: google.maps.MapMouseEvent) => {
-          if (e.latLng) onDragEnd(e.latLng.lat() - offsetLat, e.latLng.lng() - offsetLng);
+          if (e.latLng) {
+            const raw = fromVisual(e.latLng.lat(), e.latLng.lng());
+            onDragEnd(raw.lat, raw.lng);
+          }
         });
       }
       newItems.push(m);
@@ -489,10 +496,7 @@ const MapOverlays = ({
 
         // Apex Target Marker (Magenta / Purple)
         if (turn.apex && turn.apex.centerLngLat) {
-          const apexPos = {
-            lat: turn.apex.centerLngLat[1] + offsetLat,
-            lng: turn.apex.centerLngLat[0] + offsetLng
-          };
+          const apexPos = toVisual(turn.apex.centerLngLat[1], turn.apex.centerLngLat[0]);
 
           const isApexDraggable = isTurnEditing && (!editingTarget.element || editingTarget.element === 'apex');
 
@@ -520,7 +524,10 @@ const MapOverlays = ({
 
           if (isApexDraggable && onApexDrag) {
             apexMarker.addListener('dragend', (e: google.maps.MapMouseEvent) => {
-              if (e.latLng) onApexDrag(turn.id, e.latLng.lat() - offsetLat, e.latLng.lng() - offsetLng);
+              if (e.latLng) {
+                const raw = fromVisual(e.latLng.lat(), e.latLng.lng());
+                onApexDrag(turn.id, raw.lat, raw.lng);
+              }
             });
           }
           newItems.push(apexMarker);
@@ -543,9 +550,10 @@ const MapOverlays = ({
       Math.abs(curr.time.getTime() - currentTime.getTime()) < Math.abs(prev.time.getTime() - currentTime.getTime()) ? curr : prev
     );
 
+    const visualPos = toVisual(currentPoint.lat, currentPoint.lng);
     if (!marker) {
       const newMarker = new google.maps.Marker({
-        position: { lat: currentPoint.lat + offsetLat, lng: currentPoint.lng + offsetLng },
+        position: visualPos,
         map,
         icon: {
           path: google.maps.SymbolPath.CIRCLE,
@@ -559,7 +567,7 @@ const MapOverlays = ({
       });
       setMarker(newMarker);
     } else {
-      marker.setPosition({ lat: currentPoint.lat + offsetLat, lng: currentPoint.lng + offsetLng });
+      marker.setPosition(visualPos);
     }
   }, [map, currentTime, points, marker, offsetLat, offsetLng]);
 

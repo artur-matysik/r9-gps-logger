@@ -6,6 +6,7 @@ import { detectLaps, generateGateLine, formatLapTime } from './utils/lapTimer';
 import type { Lap, GateDef } from './utils/lapTimer';
 import { findNearbyTrack, saveTrack, editTrack, normalizeTrack, getEffectiveReferenceLine, fetchRemoteTracks, persistTracks, getSavedTracks } from './utils/trackManager';
 import type { SavedTrack, ReferenceLine } from './utils/trackManager';
+import { computeSessionDriftAlignment } from './utils/sessionDriftAligner';
 import { analyzeLapTurns } from './utils/turnAnalyzer';
 import { analyzeLapSectors } from './utils/sectorAnalyzer';
 
@@ -33,7 +34,7 @@ export default function App() {
   // Track Editor state
   const [isEditing, setIsEditing] = useState(false);
   const [tempTrack, setTempTrack] = useState<SavedTrack | null>(null);
-  const [editorTab, setEditorTab] = useState<'sf' | 'sectors' | 'turns' | 'refLine'>('sf');
+  const [editorTab, setEditorTab] = useState<'sf' | 'sectors' | 'turns' | 'refLine' | 'calibrate'>('sf');
   const [editingTarget, setEditingTarget] = useState<{
     type: 'startFinish' | 'sector' | 'turn';
     sectorId?: string;
@@ -195,26 +196,38 @@ export default function App() {
   };
 
   const loadSessionPoints = async (points: TrackPoint[], sessionId?: string) => {
+    const prevTrackId = (isEditing && tempTrack ? tempTrack.id : activeTrack?.id) || null;
+    const nearbyTrack = points.length > 0
+      ? findNearbyTrack([points[0].lng, points[0].lat], 5)
+      : null;
+    const isSameTrack = Boolean(prevTrackId && nearbyTrack && nearbyTrack.id === prevTrackId);
+    const keepEditorOpen = Boolean(isEditing && tempTrack && (isSameTrack || !nearbyTrack));
+
     setTrackPoints(points);
     setLaps([]);
     setSelectedLap(null);
     setZoomWindow(null);
-    setActiveTrack(null);
-    setTempTrack(null);
-    setIsEditing(false);
-    setSelectedTurnId(null);
-    setMapFocusKey('file_' + Date.now());
+
+    if (!keepEditorOpen) {
+      setTempTrack(null);
+      setIsEditing(false);
+    }
+
+    if (!isSameTrack && !keepEditorOpen) {
+      setActiveTrack(nearbyTrack);
+      setSelectedTurnId(null);
+      setMapFocusKey(nearbyTrack ? `track_${nearbyTrack.id}_${Date.now()}` : `file_${Date.now()}`);
+    }
 
     if (points.length > 0) {
       setCurrentTime(points[0].time);
-      
-      const startLngLat: [number, number] = [points[0].lng, points[0].lat];
-      const nearbyTrack = findNearbyTrack(startLngLat, 5); 
-      
-      if (nearbyTrack) {
+
+      const trackForLaps = keepEditorOpen && tempTrack ? tempTrack : nearbyTrack;
+      if (nearbyTrack && !keepEditorOpen) {
         setActiveTrack(nearbyTrack);
-        await processLaps(points, nearbyTrack, sessionId);
-        setMapFocusKey('track_' + nearbyTrack.id + '_' + Date.now());
+      }
+      if (trackForLaps) {
+        await processLaps(points, trackForLaps, sessionId);
       }
     }
   };
@@ -766,6 +779,48 @@ export default function App() {
 
   const activeMapOffset = displayTrack?.mapOffset || { lat: 0, lng: 0 };
 
+  // Rigid cross-session GPS drift elimination between active session & reference line (excluding pre/post laps)
+  const driftAlignment = useMemo(() => {
+    if (!displayOptions.autoAlignSessionDrift || isEditing || !effectiveRefLine || trackPoints.length < 30) {
+      return { target: 'none' as const, dLat: 0, dLng: 0, driftMeters: 0, dEastMeters: 0, dNorthMeters: 0 };
+    }
+    // Skip if the reference line came from the exact same currently loaded session
+    if (effectiveRefLine.sessionId && currentSessionId && effectiveRefLine.sessionId === currentSessionId) {
+      return { target: 'none' as const, dLat: 0, dLng: 0, driftMeters: 0, dEastMeters: 0, dNorthMeters: 0 };
+    }
+    const regularLapPts = laps
+      .filter(l => l.lapType === 'regular' && l.lapNumber > 0 && l.points.length > 5)
+      .flatMap(l => l.points);
+    const alignmentPoints = regularLapPts.length >= 30 ? regularLapPts : trackPoints;
+    return computeSessionDriftAlignment(alignmentPoints, effectiveRefLine, displayTrack, 8);
+  }, [displayOptions.autoAlignSessionDrift, isEditing, effectiveRefLine, laps, trackPoints, displayTrack, currentSessionId]);
+
+  const mapVisiblePoints = useMemo(() => {
+    if (driftAlignment.target !== 'session' || driftAlignment.driftMeters < 0.25) return visiblePoints;
+    return visiblePoints.map(p => ({ ...p, lat: p.lat + driftAlignment.dLat, lng: p.lng + driftAlignment.dLng }));
+  }, [visiblePoints, driftAlignment]);
+
+  const mapLaps = useMemo(() => {
+    if (driftAlignment.target !== 'session' || driftAlignment.driftMeters < 0.25) return activeLapList;
+    return activeLapList.map(lap => ({
+      ...lap,
+      points: lap.points.map(p => ({ ...p, lat: p.lat + driftAlignment.dLat, lng: p.lng + driftAlignment.dLng })),
+    }));
+  }, [activeLapList, driftAlignment]);
+
+  const mapReferenceLine = useMemo(() => {
+    if (!effectiveRefLine) return null;
+    if (driftAlignment.target !== 'reference' || driftAlignment.driftMeters < 0.25) return effectiveRefLine;
+    return {
+      ...effectiveRefLine,
+      points: effectiveRefLine.points.map(p => ({
+        ...p,
+        lat: p.lat + driftAlignment.dLat,
+        lng: p.lng + driftAlignment.dLng,
+      })),
+    };
+  }, [effectiveRefLine, driftAlignment]);
+
   return (
     <div className="flex flex-col h-screen bg-neutral-950 text-white">
       
@@ -889,11 +944,11 @@ export default function App() {
               {/* Map Section (Top/Left) */}
               <div className={isEditing ? "h-[50vh] md:h-auto md:flex-1 relative" : activeTab === 'laps' ? "h-[45vh] md:h-auto md:flex-1 relative" : "h-[35vh] md:h-[45vh] relative"}>
                 <TrackMap 
-                  points={visiblePoints}
+                  points={mapVisiblePoints}
                   gateDef={activeGateDef}
                   sectors={displayTrack?.sectors || []}
                   turns={isEditing ? (displayTrack?.turns || []) : enabledTurns}
-                  referenceLine={effectiveRefLine || null}
+                  referenceLine={mapReferenceLine}
                   selectedTurnId={selectedTurnId}
                   selectedSectorNumber={selectedSectorNumber}
                   activeTab={activeTab}
@@ -904,7 +959,7 @@ export default function App() {
                   mapOffset={activeMapOffset}
                   focusKey={`${mapFocusKey}_${activeTab}_${selectedTurnId}_${selectedSectorNumber}_${selectedLap}_${focusScope}`}
                   highlightRange={zoomWindow}
-                  laps={activeLapList}
+                  laps={mapLaps}
                   lapsByColor={displayOptions.lapsByColor}
                   selectedLapNumber={selectedLap}
                   lineWidth={displayOptions.lineWidth}
@@ -917,11 +972,16 @@ export default function App() {
                   onTurnGateDrag={handleTurnGateDrag}
                   onApexDrag={handleApexDrag}
                 />
-                <div className={`absolute p-2 text-xs rounded shadow bg-black/60 top-4 left-4 backdrop-blur-sm pointer-events-none ${isEditing ? 'hidden md:block' : ''}`}>
+                <div className={`absolute p-2 text-xs rounded shadow bg-black/60 top-4 left-4 backdrop-blur-sm pointer-events-none flex items-center gap-2 ${isEditing ? 'hidden md:block' : ''}`}>
                   <p>{isEditing ? "Drag gates/apex on map or use editor tabs to define turns, sectors, and reference line." : 
                       activeTab === 'turns' ? "Map zoomed to active turn. Select turn or change focus scope." :
                       activeTab === 'sectors' ? "Map zoomed to active sector. Select sector or change focus scope." :
                       "Select a lap to isolate it, or open Config to configure sectors and turns."}</p>
+                  {!isEditing && driftAlignment.driftMeters >= 0.25 && (
+                    <span className="px-1.5 py-0.5 rounded bg-cyan-950/90 border border-cyan-500/50 text-cyan-300 font-mono text-[10px] whitespace-nowrap">
+                      Drift aligned {driftAlignment.driftMeters.toFixed(1)}m
+                    </span>
+                  )}
                 </div>
 
                 {isEditing && tempTrack && (
@@ -929,6 +989,7 @@ export default function App() {
                      <TrackEditor 
                        track={tempTrack}
                        activeLapPoints={visiblePoints}
+                       sessionPoints={trackPoints}
                        selectedLap={currentLap}
                        laps={laps}
                        allSessions={allSessionsList}
@@ -953,6 +1014,7 @@ export default function App() {
                   <TrackEditor 
                     track={tempTrack}
                     activeLapPoints={visiblePoints}
+                    sessionPoints={trackPoints}
                     selectedLap={currentLap}
                     laps={laps}
                     allSessions={allSessionsList}

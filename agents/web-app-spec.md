@@ -12,15 +12,15 @@ The web application is a mobile-friendly React PWA designed for visualizing, ana
 
 ### 2. Full Track Definition Architecture (`src/utils/trackManager.ts`)
 Tracks are defined with a comprehensive multi-feature model:
-* **Start/Finish Gate (`GateLine`):** Center coordinate (`[lng, lat]`), bearing ($0^\circ - 359^\circ$), and gate width in meters (default 20m, range 5m–30m).
+* **Start/Finish Gate (`GateLine`):** Center coordinate (`[lng, lat]`), bearing ($0^\circ - 359^\circ$), and gate width in meters (default 20m, range 5m–40m), plus manual Map Offset Calibration in 0.5m increments with live meter readout and Reset.
 * **Timing Sectors (`TrackSector[]`):** Split gates marked by referencing defined turn boundaries (`turnId` with `boundary: 'entry' | 'exit'`). This eliminates redundant manual bearing/width adjustments and ensures sector splits stay synchronized with corner locations.
 * **Turns / Corners (`TrackTurn[]`):**
   - `turnNumber`: Sequential corner number (1, 2, ...).
   - `name`: Corner name or label (e.g. "Turn 1 - Hairpin").
   - `direction`: `'left' | 'right'`.
   - `enabled`: Optional boolean (default `true`). When toggled off, the turn is excluded from analysis calculations and navigation traversal across `TurnDashboard`, `SessionSidebar`, and `TrackMap`, but remains editable and labeled `(off)` in the Track Editor.
-  - `entryGate`: Gate line defining corner entry / braking zone (default width 20m, range 5m–30m).
-  - `exitGate`: Gate line defining corner exit / acceleration zone (default width 20m, range 5m–30m).
+  - `entryGate`: Gate line defining corner entry / braking zone (default width 20m, range 5m–40m).
+  - `exitGate`: Gate line defining corner exit / acceleration zone (default width 20m, range 5m–40m).
   - `apex`: Geodetic coordinate (`[lng, lat]`) placed on the inner curb apex, with curb position (`inside_left` | `inside_right`).
 * **Reference Line Architecture (`ReferenceLine` & `referenceLines`):**
   - Optional ordered sequences of reference points (`lat`, `lng`, `speedKmH`, `timeMs`) for delta comparisons and corner guidance.
@@ -32,6 +32,14 @@ Tracks are defined with a comprehensive multi-feature model:
 * **Persistence & Synchronization:** Stored in browser `localStorage` and synchronized automatically with the backend via `/api/tracks` endpoints (`GET` and `PUT`).
 * **Track Export (`exportTrackToFile`):** Per-track download button in Config → Manage Tracks. Produces `<slug>.track.json` with a versioned envelope `{ format: 'r9-track', version: 1, exportedAt, track: SavedTrack }`, where `track` is passed through `normalizeTrack`.
 * **Track Import (`parseTrackFile`):** "Import Track" button in Config → Manage Tracks. Accepts the versioned envelope (rejects foreign `format` or `version > TRACK_EXPORT_VERSION`) or a bare `SavedTrack` object; requires a finite `[lng, lat]` start/finish center, then normalizes. On ID or case-insensitive name collision the user chooses overwrite (keeps existing ID via `editTrack`) or copy (new ID via `saveTrack`, name suffixed `(imported)`). Persists through the standard `localStorage` + `PUT /api/tracks` sync.
+* **Deterministic Auto-Calibration Engine (`src/utils/trackCalibrator.ts` & Track Editor `Auto` tab):**
+  - Aligns pre-defined tracks against recorded GPS logs filtered strictly to the active track (current loaded session, any selected session for this track, or multi-day sampling across all riding days—round-robin up to 10 sessions with up to 3 randomly sampled closed competition `regular` laps per session, rigidly drift-aligned onto the newest session and ordered chronologically, excluding `pre-lap` and `post-lap` trajectories, with raw-point fallback only if 0 regular laps are detected).
+  - **Three-Stage Pipeline:** (1) Coarse-to-fine global 2D translation search ($\Delta\text{lat}, \Delta\text{lng}$ up to 20m) minimizing truncated squared distance from track anchors to the moving GPS trajectory cloud (fixes uniform satellite-tile offset); (2) Gate re-centering and perpendicular bearing alignment onto the median travel heading of verified passes (anchoring direction on the closest pass to reject adjacent opposite-direction straights); (3) Per-turn apex snapping onto the innermost ~25% cornering envelope using weighted smoothed curvature peak + minimum speed ($v_{\min}$), with a 25m sanity guard.
+  - **Mobile Preview & Revert:** Immediately previews calibrated gates and apexes live on `TrackMap` with an Original/Calibrated toggle, one-tap Revert, summary KPIs (global shift, S/F shift/bearing, turns refined, laps detected before $\rightarrow$ after), and clickable per-turn shift details before saving via `PUT /api/tracks`.
+* **Cross-Session GPS Drift Elimination (`src/utils/sessionDriftAligner.ts` & Display Option `autoAlignSessionDrift`):**
+  - Enabled by default in Config → Display Options (`Auto-Align Session GPS Drift`).
+  - When viewing a session alongside a reference line recorded on a different session/day, computes a single rigid global 2D translation (coarse-to-fine search up to 8 m, 0.15 m resolution, `< 15 ms` client-side) across the full circuit so day-to-day GPS ephemeris drift is eliminated while 100% preserving real corner-by-corner racing-line differences.
+  - Automatically keeps whichever trajectory sits closer to the calibrated track gates fixed and rigidly shifts the other visually on `TrackMap`, displaying a `Drift aligned X.Xm` badge when active.
 
 ### 3. Lap & Sector Timing Engine (`src/utils/lapTimer.ts`)
 * Uses `turf.lineString` and `turf.lineIntersect` to detect when a vehicle's trajectory segment intersects gate lines.
@@ -45,11 +53,12 @@ Tracks are defined with a comprehensive multi-feature model:
 ### 4. Cornering Telemetry & Guidance Engine (`src/utils/turnAnalyzer.ts`)
 Extracts cornering performance metrics for any lap:
 * **Turn Time (`durationMs`):** Interpolated elapsed duration from `turn.entryGate` crossing to `turn.exitGate` crossing.
+* **Max Speed Before Turn (`maxApproachSpeedKmH`):** Peak speed recorded on the approach segment leading into the turn (from the previous enabled turn's `exitGate`—or lap Start/Finish for Turn 1—up to `turn.entryGate`), capturing straightaway top speeds before braking zones (e.g., Sepang T1, T4, T9, T15).
 * **Entry Speed:** Interpolated speed at `turn.entryGate` crossing.
 * **Lowest Speed ($v_{\text{min}}$):** Minimum speed recorded between entry and exit gate crossings.
 * **Exit Speed:** Interpolated speed at `turn.exitGate` crossing.
 * **Actual Apex Location & Curb Distance:** Identifies GPS coordinate of $v_{\text{min}}$ and calculates distance in meters to the defined curb apex using `turf.distance`.
-* **Reference Deltas:** When a reference line is present, computes Turn Time delta ($\Delta t = t_{\text{turn}} - t_{\text{ref}}$, negative = faster/shorter) and speed deltas ($\Delta v_{\text{entry}}, \Delta v_{\text{min}}, \Delta v_{\text{exit}}$) using exact gate crossings (with speed/distance integration fallback for legacy reference lines without `timeMs`). Deltas are always displayed directly in the Turn Dashboard KPI summary cards and inside each cell of the Lap-by-Lap Turn Comparison table (`-0.123s`, `+9.9km/h`). Session averages and yellow alert banners are omitted.
+* **Reference Deltas:** When a reference line is present, computes Turn Time delta ($\Delta t = t_{\text{turn}} - t_{\text{ref}}$, negative = faster/shorter) and speed deltas ($\Delta v_{\text{maxBefore}}, \Delta v_{\text{entry}}, \Delta v_{\text{min}}, \Delta v_{\text{exit}}$) using exact gate crossings (with speed/distance integration fallback for legacy reference lines without `timeMs`). Deltas are always displayed directly in the Turn Dashboard KPI summary cards and inside each cell of the Lap-by-Lap Turn Comparison table (`-0.123s`, `+9.9km/h`). Session averages and yellow alert banners are omitted.
 
 ### 5. Multi-Sector Timing & Speed Engine (`src/utils/sectorAnalyzer.ts`)
 * Analyzes per-sector segment metrics for each lap:
@@ -66,7 +75,7 @@ Extracts cornering performance metrics for any lap:
   - **Entire Day:** Aggregates all sessions and laps recorded on that date, calculating day-wide bests, multi-session corner/sector progressions, and cross-session comparison tables.
   - **Session:** Evaluates all laps within the currently selected session, identifying session bests, averages, and lap-by-lap comparison matrices.
   - **Particular Lap:** Isolates a specific lap with highlighted trajectory on map, detailed cornering/sector KPI gauges, deltas vs reference line, and coaching feedback.
-* **Turn Dashboard:** Dropdown turn selector with prev/next controls, map auto-zoom tightly framing the corner boundaries with maximal available zoom, and Turn Time (entry to exit, shortest = best), Entry Speed, Lowest Speed ($v_{\text{min}}$), and Exit Speed telemetry. Session averages and coaching alert banners are removed; KPI cards and all rows in the five-column (`Lap`, `Time`, `Entry`, `Slowest`, `Exit`) Lap-by-Lap Turn Comparison table always show color-coded deltas relative to the active reference line, with per-lap color badges and border accents matching the map, chart, and sidebar.
+* **Turn Dashboard:** Dropdown turn selector with prev/next controls, map auto-zoom tightly framing the corner boundaries with maximal available zoom, and Turn Time (entry to exit, shortest = best), Max Before (peak approach speed), Entry Speed, Lowest Speed ($v_{\text{min}}$), and Exit Speed telemetry. Session averages and coaching alert banners are removed; KPI cards and all rows in the six-column (`Lap`, `Time`, `Max`, `Entry`, `Slowest`, `Exit`) Lap-by-Lap Turn Comparison table always show color-coded deltas relative to the active reference line, with per-lap color badges and border accents matching the map, chart, and sidebar.
 * **Sector Dashboard:** Dropdown sector selector with prev/next controls, map auto-zoom tightly framing the timing sector, and split times/speeds comparison matrix.
 * **Pre-Lap & Post-Lap Detection Engine (`src/utils/lapTimer.ts`):**
   - Sessions are evaluated as a unified sequence without aggressive stint splitting, preventing spurious micro-stints caused by stationary pit stops, slow warm-ups, or initial GPS lock acquisition.
@@ -84,8 +93,8 @@ Extracts cornering performance metrics for any lap:
 
 ### 7. Telemetry Visualizer & Map Sync (`TrackMap.tsx` & `TelemetryChart.tsx`)
 * **Layered Map Overlays:** Renders Start/Finish gate (green), Sector split gates (amber), Turn Entry (cyan) and Exit (orange) gates, Apex target pins (purple), and dashed Reference Lines.
-* **Mobile-Optimized Bounds Auto-Fitting & Maximal Corner Zoom:** Automatically pans and zooms map into the active lap, turn, or sector with mobile-aware viewport padding. In Turn focus mode, bounding coordinates are restricted strictly to the turn entry gate, exit gate, and apex, centering on the corner and maximizing available satellite zoom level (clamped up to zoom 20). Tapping a lap on mobile smoothly scrolls the map into view.
-* **Interactive Track Editor:** Direct on-map manipulation of gate positions and apex pins with real-time recalculation of laps and corner metrics, launched via Config. Desktop renders as a floating right-side panel (`md+`); mobile (`< md`) renders below the map with a Collapse/Expand toggle so the map remains unobstructed while editing.
+* **Mobile-Optimized Bounds Auto-Fitting & Maximal Corner Zoom:** Automatically pans and zooms map into the active lap, turn, or sector with mobile-aware viewport padding, while preserving current map zoom and pan position when switching between sessions on the same track. In Turn focus mode, bounding coordinates are restricted strictly to the turn entry gate, exit gate, and apex, centering on the corner and maximizing available satellite zoom level (clamped up to zoom 20). Tapping a lap on mobile smoothly scrolls the map into view.
+* **Interactive Track Editor:** Direct on-map manipulation of gate positions and apex pins with real-time recalculation of laps and corner metrics, launched via Config. Desktop renders as a floating right-side panel (`md+`); mobile (`< md`) renders below the map with a Collapse/Expand toggle so the map remains unobstructed while editing. Switching sessions on the same track in the sidebar keeps the Track Editor open (preserving unsaved edits and map zoom/pan) and evaluates the newly selected session live against the draft track for multi-day alignment verification.
 * **ECharts Synchronization:** Synchronizes speed curves with map position marker and zoom selection. Updates the vertical sync `markLine` imperatively in merge mode without triggering full chart re-renders during scrubbing, keeping the speed tooltip (`confine: true`) visible when scrolling/scrubbing stops.
 * **Display Options & "Laps by Color" (`src/utils/lapColors.ts`):**
   - Configurable via Config -> Display Options tab (persisted in `localStorage` under `r9_display_options`).

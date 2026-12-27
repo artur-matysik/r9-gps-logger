@@ -11,6 +11,7 @@ export interface TurnMetric {
   direction: TurnDirection;
   
   // Speeds
+  maxApproachSpeedKmH: number; // Peak speed on approach straight before turn entry
   entrySpeedKmH: number;
   minSpeedKmH: number;      // Lowest cornering speed
   exitSpeedKmH: number;
@@ -28,6 +29,8 @@ export interface TurnMetric {
   // Reference comparison (only populated if reference line exists)
   refDurationMs?: number;
   deltaDurationMs?: number;    // durationMs - refDurationMs (negative = faster/shorter than ref)
+  refMaxApproachSpeedKmH?: number;
+  deltaMaxApproachSpeedKmH?: number; // maxApproachSpeed - refMaxApproach
   refEntrySpeedKmH?: number;
   refMinSpeedKmH?: number;
   refExitSpeedKmH?: number;
@@ -86,8 +89,12 @@ export function analyzeLapTurns(
   }
 
   const results: TurnMetric[] = [];
+  const orderedTurns = [...turns].sort((a, b) => a.turnNumber - b.turnNumber);
 
-  for (const turn of turns) {
+  let prevExitIndex = 0;
+  let prevRefExitIndex = 0;
+
+  for (const turn of orderedTurns) {
     if (turn.enabled === false) continue;
     if (!turn.entryGate || !turn.exitGate || !turn.apex) continue;
 
@@ -101,12 +108,21 @@ export function analyzeLapTurns(
     const entryTime = entryCross.time;
     const entrySpeedKmH = entryCross.speedKmH;
 
+    // 1b. Max speed before the turn (from previous turn's exit gate — or lap start for Turn 1 — up to this turn's entry gate)
+    const approachStartIdx = prevExitIndex <= entryIndex ? prevExitIndex : 0;
+    let maxApproachSpeedKmH = entrySpeedKmH;
+    for (let k = approachStartIdx; k < entryIndex; k++) {
+      const spd = lapPoints[k]?.speedKmH ?? 0;
+      if (spd > maxApproachSpeedKmH) maxApproachSpeedKmH = spd;
+    }
+
     // 2. Scan from entry forward for exit gate intersection
     const exitCross = interpolateGateCrossing(lapPoints, exitLine, entryIndex);
     if (!exitCross || !exitCross.time) continue;
     const exitIndex = exitCross.index;
     const exitTime = exitCross.time;
     const exitSpeedKmH = exitCross.speedKmH;
+    prevExitIndex = exitIndex;
 
     // 3. Extract points inside the turn
     const turnPoints = lapPoints.slice(entryIndex - 1, exitIndex + 1);
@@ -137,6 +153,7 @@ export function analyzeLapTurns(
       turnNumber: turn.turnNumber,
       name: turn.name,
       direction: turn.direction,
+      maxApproachSpeedKmH,
       entrySpeedKmH,
       minSpeedKmH: minSpeed,
       exitSpeedKmH,
@@ -158,10 +175,24 @@ export function analyzeLapTurns(
         ? interpolateGateCrossing(refPts, exitLine, refEntryCross.index)
         : interpolateGateCrossing(refPts, exitLine, 1);
 
+      let refMaxApproach: number | null = null;
       let refEntry = refEntryCross ? refEntryCross.speedKmH : null;
       let refExit = refExitCross ? refExitCross.speedKmH : null;
       let refMin: number | null = null;
       let refDurationMs: number | null = null;
+
+      if (refEntryCross) {
+        const refApproachStart = prevRefExitIndex <= refEntryCross.index ? prevRefExitIndex : 0;
+        let refMax = refEntryCross.speedKmH;
+        for (let k = refApproachStart; k < refEntryCross.index; k++) {
+          const spd = refPts[k]?.speedKmH ?? 0;
+          if (spd > refMax) refMax = spd;
+        }
+        refMaxApproach = refMax;
+      }
+      if (refExitCross) {
+        prevRefExitIndex = refExitCross.index;
+      }
 
       if (refEntryCross && refExitCross && refExitCross.index >= refEntryCross.index) {
         const refTurnPts = refPts.slice(refEntryCross.index - 1, refExitCross.index + 1);
@@ -220,6 +251,10 @@ export function analyzeLapTurns(
       if (refDurationMs !== null && refDurationMs > 0 && durationMs > 0) {
         metric.refDurationMs = refDurationMs;
         metric.deltaDurationMs = durationMs - refDurationMs;
+      }
+      if (refMaxApproach !== null && refMaxApproach > 0) {
+        metric.refMaxApproachSpeedKmH = refMaxApproach;
+        metric.deltaMaxApproachSpeedKmH = maxApproachSpeedKmH - refMaxApproach;
       }
       if (refEntry > 0) {
         metric.refEntrySpeedKmH = refEntry;
