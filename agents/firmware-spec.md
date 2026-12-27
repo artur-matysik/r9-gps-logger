@@ -62,7 +62,7 @@ Buttons map dynamic software functions to physical pins using `INPUT_PULLUP`. Th
 * **WIFI / RADIO:**
   * Cycles Radio Modes sequentially: `RADIO_OFF` $\rightarrow$ `RADIO_AP` $\rightarrow$ `RADIO_MOCK_ESP_NOW` $\rightarrow$ `RADIO_BT` $\rightarrow$ `RADIO_OFF`.
   * Defaults to Button 2 (GPIO 27).
-  * Bluetooth and Wi-Fi are OFF by default on boot, ensuring 0% RF interference and 100% clean heap during standalone logging.
+  * Web AP and Bluetooth Classic are OFF by default on boot, while the lightweight **Pilot ESP-NOW link** stays active on `ESPNOW_WIFI_CHANNEL` across all normal radio modes (AP runs in `WIFI_AP_STA` on `ESPNOW_WIFI_CHANNEL`, and BT mode enables Wi-Fi modem sleep for coexistence).
   * In `RADIO_MOCK_ESP_NOW` mode, telemetry packets (`CockpitTelemetryPacket`) are transmitted over ESP-NOW via a dedicated FreeRTOS background task pinned to Core 0 at a deterministic 10Hz (100ms interval) with Wi-Fi modem sleep disabled and channel locked via promiscuous mode.
 * **RATE:** 
   * Instantly cycles the GPS module between 1Hz, 5Hz, and 10Hz via UBX commands. 
@@ -180,3 +180,55 @@ struct __attribute__((packed)) CockpitTelemetryPacket {
   * $0\text{ km/h} \to +5\text{ km/h}$: Smooth gradient from Orange to Green `(0, 255, 0)`.
   * $\ge +5\text{ km/h}$: Solid GREEN (Faster than reference).
 * **Power Conservation:** If no frame is received for >3000ms (`PACKET_TIMEOUT_MS`), LEDs shut OFF completely to preserve LiPo battery charge when parked in the pit lane.
+
+---
+
+## 8. Pilot Remote (`firmware_pilot`) — LED Sync & Remote Control
+To allow keeping the main ESP32 logger hidden under the motorcycle seat while retaining full visual status feedback and remote control at the handlebars, the main unit pairs with a Seeed XIAO ESP32-S3 **Pilot** unit over bidirectional ESP-NOW.
+
+### Packet Specification (`pilot_packet.h`)
+```cpp
+#define PILOT_PACKET_MAGIC   0x5250 // "RP"
+#define PILOT_PROTO_VERSION  1
+
+struct __attribute__((packed)) PilotLedPacket { // 14 bytes (Main -> Pilot)
+  uint16_t magic;         // 0x5250
+  uint8_t  version;       // 1
+  uint8_t  type;          // PILOT_PKT_LED_SYNC (1)
+  uint16_t seq;           // Incrementing sequence counter
+  uint8_t  r;             // Full-scale Red (0..255)
+  uint8_t  g;             // Full-scale Green (0..255)
+  uint8_t  b;             // Full-scale Blue (0..255)
+  uint8_t  brightness;    // Main unit brightness scale (default 50)
+  uint8_t  flags;         // Bit 0: logging, Bit 1: GPS valid, Bit 2: SD mounted, Bit 3: syncing
+  uint8_t  reserved;      // Padding
+  uint16_t speed_kmh_x10; // Current GPS speed in 0.1 km/h units
+};
+
+struct __attribute__((packed)) PilotCommandPacket { // 8 bytes (Pilot -> Main)
+  uint16_t magic;       // 0x5250
+  uint8_t  version;     // 1
+  uint8_t  type;        // PILOT_PKT_BUTTON_CMD (2)
+  uint16_t seq;         // Incrementing command ID (deduplicated by Main Unit)
+  uint8_t  button;      // 1 = START/STOP, 2 = SYNC
+  uint8_t  reserved;    // Padding
+};
+```
+* **Coexistence with Cockpit Telemetry:** `PilotLedPacket` (14 bytes) and `PilotCommandPacket` (8 bytes) use magic `0x5250`, distinct from the 18-byte `CockpitTelemetryPacket` (`0x5239`), so both protocols coexist on `ESPNOW_WIFI_CHANNEL` (channel 1) without interference.
+
+### Main Unit Behavior (`firmware`)
+* **Immediate LED Mirroring & 5Hz Speed Telemetry:** Every call to `setNeoPixel(r, g, b)` caches the RGB state and immediately broadcasts a `PilotLedPacket` (including live GPS speed in `speed_kmh_x10`) over ESP-NOW. A 200ms periodic heartbeat (`PILOT_HEARTBEAT_MS`, 5Hz) streams live speed and keeps solid LED states synced.
+* **Remote Command Reception:** Registers an ESP-NOW RX callback (`onPilotDataRecv`) that validates `PilotCommandPacket`, deduplicates repeated frames with the same `(srcMac, seq)` within `PILOT_CMD_DEDUP_MS` (1000ms), and queues the button event for execution in `loop()` (`START/STOP` toggles logging identically to Button 4; `SYNC` triggers in-place or warm-reboot sync identically to Button 1).
+* **Hotspot Sync Handoff & Result Mirroring:** Right before leaving Channel 1 to connect to the phone Hotspot in `syncAllLogs()`, the main unit sends 3 redundant `PilotLedPacket` frames with `PILOT_FLAG_SYNCING` set. Once the upload finishes and Hotspot STA disconnects, ESP-NOW is restored on Channel 1 **before** playing the final outcome blinks (3× Green, 2× Cyan, 4× Yellow, or 3× Red↔Purple) so the Pilot mirrors the exact sync result, then the previous radio mode is restored silently.
+
+### Pilot Unit Behavior (`firmware_pilot` — Seeed XIAO ESP32-S3)
+* **Hardware Wiring:**
+  * WS2812 RGB LED panel on `D10` (`GPIO9`), driven via `rgbLedWrite()` scaled by the packet's `brightness` value.
+  * **SYNC Button:** `D0` (`GPIO1`) wired to `GND` (`INPUT_PULLUP`, 50ms debounce).
+  * **START/STOP Button:** `D1` (`GPIO2`) wired to `GND` (`INPUT_PULLUP`, 50ms debounce).
+  * **1.3" SH1106 I2C OLED (128x64):** `SDA` $\rightarrow$ `D4` (`GPIO5`), `SCL` $\rightarrow$ `D5` (`GPIO6`), `VCC` $\rightarrow$ `3V3`, `GND` $\rightarrow$ `GND` (Hardware I2C at 400 kHz via `U8g2`).
+* **OLED Speed Display:** Displays current GPS speed in large 42px numerals (`u8g2_font_logisoso42_tr`) with `km/h` label, `REC` badge when logging, `---` + `NO FIX` when waiting for GPS lock, `SYNCING` during Hotspot upload, and `NO LINK` when disconnected.
+* **Auto-Pairing:** Listens on `PILOT_ESPNOW_CHANNEL` (channel 1). On receiving the first valid `PilotLedPacket`, locks onto the main unit's MAC address and registers it as a unicast ESP-NOW peer.
+* **Reliable Command TX:** Each button press sends a unicast `PilotCommandPacket` to the paired main unit 3 times (25ms apart, non-blocking) with the same `seq` for RF resilience. Pressing a button while disconnected flashes dim red twice on `D10`.
+* **Syncing Indicator:** When `PILOT_FLAG_SYNCING` is received and the main unit goes off-channel for Hotspot upload, the Pilot keeps pairing intact and displays a purple pulsing animation (`300ms ON / 300ms OFF`, up to `PILOT_SYNC_TIMEOUT_MS` = 120s) until the main unit returns on Channel 1 to mirror the final sync outcome blinks.
+* **Searching Indicator:** If no packet is received for >3000ms (`PILOT_LINK_TIMEOUT_MS`) outside of sync, clears pairing and shows a slow soft-blue pulse (200ms ON / 1300ms OFF) on `D10` until the main unit comes back in range.

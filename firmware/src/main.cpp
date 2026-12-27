@@ -14,11 +14,13 @@
 #include <WiFiClientSecure.h>
 #include <esp_now.h>
 #include <esp_wifi.h>
+#include <esp_idf_version.h>
 #include <vector>
 #include <algorithm>
 
 #include "config.h"
 #include "telemetry_packet.h"
+#include "pilot_packet.h"
 #include "web_ui.h"
 #include "splash_image.h"
 
@@ -36,6 +38,7 @@
 #define BOOT_BUTTON 0
 #define NEOPIXEL_PIN 16 // Change if your board uses a different pin for the WS2812
 #define NUMPIXELS 1
+#define NEOPIXEL_BRIGHTNESS 50
 
 HardwareSerial gpsSerial(2); // Use UART2
 TinyGPSPlus gps;
@@ -52,10 +55,13 @@ enum RadioMode {
 // Forward Declarations
 void updateOLED(String customMessage = "");
 void pumpGps();
-void setRadioMode(RadioMode mode);
+void setRadioMode(RadioMode mode, bool silent = false);
 void cycleRadioMode();
 void syncAllLogs(bool isWarmReboot = false);
 void sendMockTelemetry();
+void ensureEspNowActive(bool keepAp);
+void stopEspNow();
+void sendPilotLedState(uint8_t r, uint8_t g, uint8_t b);
 
 WebServer server(80);
 Adafruit_NeoPixel pixels(NUMPIXELS, NEOPIXEL_PIN, NEO_GRB + NEO_KHZ800);
@@ -182,6 +188,7 @@ String radioStatusStr = "Radio: OFF";
 unsigned long lastDebugTime = 0;
 bool sdMounted = false;
 bool isLogging = false;
+bool isSyncing = false;
 bool sessionHadValidFix = false;
 int currentGpsRate = 10; // Overridden by config
 File logFile;
@@ -214,10 +221,103 @@ unsigned long lastBlinkTime = 0;
 bool blinkState = false;
 bool ledNeedsRefresh = false;
 
+// Pilot LED sync & remote command state
+uint8_t lastLedR = 0;
+uint8_t lastLedG = 0;
+uint8_t lastLedB = 0;
+uint16_t pilotLedSeq = 0;
+unsigned long lastPilotLedSendTime = 0;
+
+static portMUX_TYPE pilotRxMux = portMUX_INITIALIZER_UNLOCKED;
+static volatile uint8_t pendingPilotBtn = PILOT_BTN_NONE;
+static uint16_t lastPilotCmdSeq = 0;
+static uint8_t lastPilotCmdMac[6] = {0};
+static unsigned long lastPilotCmdTime = 0;
+static bool hasLastPilotCmd = false;
+
+static void handlePilotCommandRx(const uint8_t *srcMac, const uint8_t *data, int len) {
+  if (len != (int)sizeof(PilotCommandPacket)) {
+    return;
+  }
+  const PilotCommandPacket *pkt = (const PilotCommandPacket *)data;
+  if (pkt->magic != PILOT_PACKET_MAGIC ||
+      pkt->version != PILOT_PROTO_VERSION ||
+      pkt->type != PILOT_PKT_BUTTON_CMD) {
+    return;
+  }
+
+  unsigned long now = millis();
+  portENTER_CRITICAL_ISR(&pilotRxMux);
+  bool isDup = hasLastPilotCmd &&
+               (pkt->seq == lastPilotCmdSeq) &&
+               (memcmp(lastPilotCmdMac, srcMac, 6) == 0) &&
+               ((now - lastPilotCmdTime) < PILOT_CMD_DEDUP_MS);
+  if (!isDup) {
+    hasLastPilotCmd = true;
+    lastPilotCmdSeq = pkt->seq;
+    memcpy(lastPilotCmdMac, srcMac, 6);
+    lastPilotCmdTime = now;
+    pendingPilotBtn = pkt->button;
+  }
+  portEXIT_CRITICAL_ISR(&pilotRxMux);
+}
+
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 0, 0)
+static void onPilotDataRecv(const esp_now_recv_info_t *info, const uint8_t *data, int len) {
+  if (!info || !info->src_addr) return;
+  handlePilotCommandRx(info->src_addr, data, len);
+}
+#else
+static void onPilotDataRecv(const uint8_t *mac_addr, const uint8_t *data, int len) {
+  if (!mac_addr) return;
+  handlePilotCommandRx(mac_addr, data, len);
+}
+#endif
+
 // ---------------------------------------------------------
-// Helper: Set NeoPixel Color
+// Helper: Set NeoPixel Color (and mirror to Pilot over ESP-NOW)
 // ---------------------------------------------------------
+void sendPilotLedState(uint8_t r, uint8_t g, uint8_t b) {
+  if (!isEspNowActive) return;
+
+  PilotLedPacket pkt;
+  pkt.magic = PILOT_PACKET_MAGIC;
+  pkt.version = PILOT_PROTO_VERSION;
+  pkt.type = PILOT_PKT_LED_SYNC;
+  pkt.seq = pilotLedSeq++;
+  pkt.r = r;
+  pkt.g = g;
+  pkt.b = b;
+  pkt.brightness = NEOPIXEL_BRIGHTNESS;
+  pkt.flags = 0;
+  if (isLogging) pkt.flags |= PILOT_FLAG_LOGGING;
+  if (gps.location.isValid()) pkt.flags |= PILOT_FLAG_GPS_VALID;
+  if (sdMounted) pkt.flags |= PILOT_FLAG_SD_MOUNTED;
+  if (isSyncing) pkt.flags |= PILOT_FLAG_SYNCING;
+  pkt.reserved = 0;
+
+  if (gps.location.isValid() && gps.speed.isValid()) {
+    double spd = gps.speed.kmph();
+    if (spd < 0.0) spd = 0.0;
+    if (spd > 999.9) spd = 999.9;
+    pkt.speed_kmh_x10 = (uint16_t)(spd * 10.0 + 0.5);
+  } else {
+    pkt.speed_kmh_x10 = 0;
+  }
+
+  static const uint8_t broadcastAddr[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+  esp_now_send(broadcastAddr, (uint8_t*)&pkt, sizeof(pkt));
+  lastPilotLedSendTime = millis();
+}
+
 void setNeoPixel(uint8_t r, uint8_t g, uint8_t b) {
+  lastLedR = r;
+  lastLedG = g;
+  lastLedB = b;
+
+  // Mirror immediately to paired Pilot unit over ESP-NOW
+  sendPilotLedState(r, g, b);
+
   // If free heap is critically low (< 35KB, e.g. during simultaneous AP+BT coexistence),
   // the ESP32 RMT driver fails to allocate interrupt queues and will panic/abort.
   if (ESP.getFreeHeap() < 35000) {
@@ -419,33 +519,70 @@ const char* getResetReasonStr(esp_reset_reason_t r) {
   }
 }
 
-void setRadioMode(RadioMode mode) {
+void stopEspNow() {
+  if (isEspNowActive) {
+    esp_now_deinit();
+    isEspNowActive = false;
+  }
+}
+
+void ensureEspNowActive(bool keepAp) {
+  if (keepAp) {
+    WiFi.mode(WIFI_AP_STA);
+  } else {
+    WiFi.mode(WIFI_STA);
+    WiFi.disconnect();
+    delay(20);
+  }
+
+  // Modem sleep MUST stay enabled if Bluetooth controller has been loaded
+  WiFi.setSleep(btEverStarted);
+  WiFi.setTxPower(WIFI_POWER_8_5dBm);
+
+  if (!keepAp) {
+    esp_wifi_set_promiscuous(true);
+    esp_wifi_set_channel(ESPNOW_WIFI_CHANNEL, WIFI_SECOND_CHAN_NONE);
+    esp_wifi_set_promiscuous(false);
+  }
+
+  if (!isEspNowActive) {
+    if (esp_now_init() == ESP_OK) {
+      esp_now_register_recv_cb(onPilotDataRecv);
+      esp_now_peer_info_t peerInfo = {};
+      memset(&peerInfo, 0, sizeof(peerInfo));
+      memset(peerInfo.peer_addr, 0xFF, 6);
+      peerInfo.channel = 0; // Follow active Wi-Fi channel (ESPNOW_WIFI_CHANNEL)
+      peerInfo.ifidx = WIFI_IF_STA;
+      peerInfo.encrypt = false;
+      if (esp_now_add_peer(&peerInfo) == ESP_OK) {
+        isEspNowActive = true;
+        Serial.printf("ESP-NOW active on ch %d (Pilot LED sync + remote control ready)\n", ESPNOW_WIFI_CHANNEL);
+      } else {
+        Serial.println(F("ESP-NOW failed to register broadcast peer!"));
+      }
+    } else {
+      Serial.println(F("ESP-NOW initialization failed!"));
+    }
+  }
+}
+
+void setRadioMode(RadioMode mode, bool silent) {
   Serial.printf("[RADIO] setRadioMode transition: %d -> %d\n", (int)currentRadioMode, (int)mode);
   currentRadioMode = mode;
   bool wantAp = (mode == RADIO_AP);
   bool wantBt = (mode == RADIO_BT);
-  bool wantEspNow = (mode == RADIO_MOCK_ESP_NOW);
 
-  // Manage ESP-NOW deinit if transitioning away from MOCK mode
-  if (!wantEspNow && isEspNowActive) {
-    Serial.println(F("De-initializing ESP-NOW radio..."));
-    esp_now_deinit();
-    WiFi.mode(WIFI_OFF);
-    isEspNowActive = false;
-  }
-
-  // Manage AP state
+  // Manage AP state (lock AP to ESPNOW_WIFI_CHANNEL so Pilot ESP-NOW stays synced)
   if (wantAp && !isApActive) {
-    Serial.println(F("Turning Wi-Fi AP ON..."));
-    WiFi.mode(WIFI_AP);
-    WiFi.softAP("R9-GPS-Logger");
+    Serial.println(F("Turning Wi-Fi AP ON (AP+STA for Pilot ESP-NOW)..."));
+    WiFi.mode(WIFI_AP_STA);
+    WiFi.softAP("R9-GPS-Logger", nullptr, ESPNOW_WIFI_CHANNEL);
     server.begin();
     isApActive = true;
   } else if (!wantAp && isApActive) {
     Serial.println(F("Turning Wi-Fi AP OFF..."));
     server.stop();
     WiFi.softAPdisconnect(true);
-    WiFi.mode(WIFI_OFF);
     isApActive = false;
   }
 
@@ -475,32 +612,8 @@ void setRadioMode(RadioMode mode) {
     }
   }
 
-  // Manage ESP-NOW initialization if entering MOCK mode
-  if (wantEspNow && !isEspNowActive) {
-    Serial.println(F("Initializing ESP-NOW Mock transmission..."));
-    WiFi.mode(WIFI_STA);
-    if (!btEverStarted) {
-      WiFi.setSleep(false); // Disable modem sleep if Bluetooth controller is not loaded
-    }
-    WiFi.disconnect();
-    delay(20);
-    esp_wifi_set_promiscuous(true);
-    esp_wifi_set_channel(ESPNOW_WIFI_CHANNEL, WIFI_SECOND_CHAN_NONE);
-    esp_wifi_set_promiscuous(false);
-    if (esp_now_init() == ESP_OK) {
-      esp_now_peer_info_t peerInfo = {};
-      memset(&peerInfo, 0, sizeof(peerInfo));
-      memset(peerInfo.peer_addr, 0xFF, 6);
-      peerInfo.channel = ESPNOW_WIFI_CHANNEL;
-      peerInfo.ifidx = WIFI_IF_STA;
-      peerInfo.encrypt = false;
-      esp_now_add_peer(&peerInfo);
-      isEspNowActive = true;
-      Serial.println(F("ESP-NOW broadcast peer registered successfully."));
-    } else {
-      Serial.println(F("ESP-NOW initialization failed!"));
-    }
-  }
+  // Keep ESP-NOW active across all normal modes so Pilot LED stays synchronized
+  ensureEspNowActive(wantAp);
 
   Serial.printf("[RADIO] Mode %d active | Free heap: %u, Max block: %u\n",
                 (int)currentRadioMode, ESP.getFreeHeap(), ESP.getMaxAllocHeap());
@@ -510,22 +623,22 @@ void setRadioMode(RadioMode mode) {
     case RADIO_OFF:
       radioStatusStr = "Radio: OFF";
       Serial.println(F("Radio Mode: OFF (WiFi & BT Disabled)"));
-      for (int i = 0; i < 2; i++) { setNeoPixel(255, 100, 0); delay(80); setNeoPixel(0, 0, 0); delay(80); }
+      if (!silent) { for (int i = 0; i < 2; i++) { setNeoPixel(255, 100, 0); delay(80); setNeoPixel(0, 0, 0); delay(80); } }
       break;
     case RADIO_AP:
       radioStatusStr = "Radio: AP (Web)";
       Serial.println(F("Radio Mode: AP (Web UI active at 192.168.4.1)"));
-      for (int i = 0; i < 2; i++) { setNeoPixel(0, 255, 255); delay(80); setNeoPixel(0, 0, 0); delay(80); }
+      if (!silent) { for (int i = 0; i < 2; i++) { setNeoPixel(0, 255, 255); delay(80); setNeoPixel(0, 0, 0); delay(80); } }
       break;
     case RADIO_MOCK_ESP_NOW:
       radioStatusStr = "Radio: MOCK SEND";
       Serial.println(F("Radio Mode: MOCK ESP-NOW (Transmitting speed delta to cockpit display)"));
-      for (int i = 0; i < 2; i++) { setNeoPixel(255, 255, 255); delay(80); setNeoPixel(0, 0, 0); delay(80); }
+      if (!silent) { for (int i = 0; i < 2; i++) { setNeoPixel(255, 255, 255); delay(80); setNeoPixel(0, 0, 0); delay(80); } }
       break;
     case RADIO_BT:
       radioStatusStr = "Radio: BT (Chrono)";
       Serial.println(F("Radio Mode: BT (RaceChrono SPP active)"));
-      for (int i = 0; i < 2; i++) { setNeoPixel(0, 0, 255); delay(80); setNeoPixel(0, 0, 0); delay(80); }
+      if (!silent) { for (int i = 0; i < 2; i++) { setNeoPixel(0, 0, 255); delay(80); setNeoPixel(0, 0, 0); delay(80); } }
       break;
   }
   ledNeedsRefresh = true;
@@ -620,11 +733,32 @@ void sendTelegramMessage(String text) {
   }
 }
 
+void notifyPilotSyncStarting() {
+  isSyncing = true;
+  if (isEspNowActive) {
+    // Send 3 redundant packets before leaving Channel 1 so Pilot enters purple "Syncing..." mode
+    for (int i = 0; i < 3; i++) {
+      sendPilotLedState(255, 0, 255);
+      delay(15);
+    }
+  }
+}
+
 void syncAllLogs(bool isWarmReboot) {
+  enum SyncOutcome {
+    SYNC_WIFI_FAIL,
+    SYNC_NO_FILES,
+    SYNC_OK,
+    SYNC_ERROR
+  };
+  SyncOutcome outcome = SYNC_OK;
+
   updateOLED("SYNC: Starting...");
   Serial.println(F("Starting SYNC upload sequence..."));
 
   RadioMode prevRadioMode = currentRadioMode;
+  notifyPilotSyncStarting();
+
   if (!isWarmReboot) {
     // If running in-place, pause current AP or ESP-NOW if running
     if (isApActive) {
@@ -633,8 +767,7 @@ void syncAllLogs(bool isWarmReboot) {
       isApActive = false;
     }
     if (isEspNowActive) {
-      esp_now_deinit();
-      isEspNowActive = false;
+      stopEspNow();
     }
   }
 
@@ -657,167 +790,175 @@ void syncAllLogs(bool isWarmReboot) {
     setPersistentStatus("Sync Failed (WiFi)");
     updateOLED("SYNC: WiFi Failed");
     Serial.println(F("Not connected to Hotspot. Skipping SYNC."));
-    
-    // 4x fast Yellow = Wi-Fi Hotspot connection failed
-    blinkLed(255, 200, 0, 4, 150, 150);
-    delayWithGps(800);
-    
-    WiFi.disconnect(true, true);
-    WiFi.mode(WIFI_OFF);
-    if (isWarmReboot) {
-      ESP.restart();
-    } else {
-      setRadioMode(prevRadioMode);
-      pumpGps();
-      updateOLED();
-    }
-    return;
-  }
-
-  Serial.print(F("Hotspot connected. ESP32 IP: "));
-  Serial.print(WiFi.localIP());
-  Serial.print(F(", Gateway IP: "));
-  Serial.println(WiFi.gatewayIP());
-
-  updateOLED("SYNC: Connected!");
-  setNeoPixel(255, 0, 255);
-
-  // Single Pass: Collect all unsynced log files (ignoring _SYNCED, _NOFIX, and _EMPTY)
-  updateOLED("SYNC: Scanning...");
-  std::vector<String> filesToSync;
-  std::vector<String> emptyFiles;
-  File scanRoot = SD.open("/");
-  File scanFile = scanRoot.openNextFile();
-  while (scanFile) {
-    pumpGps();
-    if (!scanFile.isDirectory()) {
-      String fname = String(scanFile.name());
-      if (!fname.startsWith("/")) fname = "/" + fname;
-      if (fname.startsWith("/log_") &&
-          fname.indexOf("_SYNCED") == -1 &&
-          fname.indexOf("_NOFIX") == -1 &&
-          fname.indexOf("_EMPTY") == -1) {
-        if (scanFile.size() == 0) {
-          emptyFiles.push_back(fname);
-        } else {
-          filesToSync.push_back(fname);
-        }
-      }
-    }
-    scanFile.close();
-    scanFile = scanRoot.openNextFile();
-  }
-  scanRoot.close();
-
-  // Tag any 0-byte leftover logs (e.g. from unexpected power loss) as _EMPTY so they never break sync
-  for (const String& emptyName : emptyFiles) {
-    String tagged = emptyName;
-    if (tagged.endsWith(".txt")) {
-      tagged.replace(".txt", "_EMPTY.txt");
-    } else {
-      tagged += "_EMPTY";
-    }
-    if (SD.rename(emptyName, tagged)) {
-      Serial.println("Skipped empty 0-byte log and renamed to: " + tagged);
-    } else {
-      Serial.println("Skipped empty 0-byte log (rename failed): " + emptyName);
-    }
-  }
-
-  // Sort newest-first: timestamped /log_YYYYMMDD_... files first (descending), then fallback /log_N... files (descending)
-  auto isTimestampedLog = [](const String& name) -> bool {
-    if (name.length() < 14) return false;
-    for (int i = 5; i < 13; i++) {
-      if (!isDigit(name[i])) return false;
-    }
-    return name[13] == '_';
-  };
-  std::sort(filesToSync.begin(), filesToSync.end(), [&](const String& a, const String& b) {
-    bool aTs = isTimestampedLog(a);
-    bool bTs = isTimestampedLog(b);
-    if (aTs != bTs) return aTs; // Timestamped logs always sync before fallback counter logs
-    return a > b; // Descending (most recent first)
-  });
-
-  int totalToSync = (int)filesToSync.size();
-
-  if (totalToSync == 0) {
-    setPersistentStatus("Sync: No new files");
-    updateOLED("SYNC: No files.");
-    Serial.println(F("No new sessions to sync."));
-    if (appConfig.telegram_send_message && appConfig.telegram_send_if_empty) {
-      sendTelegramMessage("No new sessions to sync.");
-    }
-    // 2x slow Cyan/Teal = Connected OK, no new files to sync
-    blinkLed(0, 255, 180, 2, 250, 200);
-    delayWithGps(500);
+    outcome = SYNC_WIFI_FAIL;
   } else {
-    int attemptedCount = 0;
-    int syncedCount = 0;
-    bool anyFailed = false;
+    Serial.print(F("Hotspot connected. ESP32 IP: "));
+    Serial.print(WiFi.localIP());
+    Serial.print(F(", Gateway IP: "));
+    Serial.println(WiFi.gatewayIP());
 
-    for (const String& fname : filesToSync) {
+    updateOLED("SYNC: Connected!");
+    setNeoPixel(255, 0, 255);
+
+    // Single Pass: Collect all unsynced log files (ignoring _SYNCED, _NOFIX, and _EMPTY)
+    updateOLED("SYNC: Scanning...");
+    std::vector<String> filesToSync;
+    std::vector<String> emptyFiles;
+    File scanRoot = SD.open("/");
+    File scanFile = scanRoot.openNextFile();
+    while (scanFile) {
       pumpGps();
-      attemptedCount++;
-      String msg = "Syncing: " + String(attemptedCount) + "/" + String(totalToSync);
-      updateOLED(msg);
-
-      bool success = true;
-      if (appConfig.telegram_send_log) {
-        success = uploadSingleFile(fname);
-      } else {
-        Serial.println("Skipping upload due to config, just renaming: " + fname);
-      }
-
-      if (success) {
-        syncedCount++;
-        String newName = fname;
-        newName.replace(".txt", "_SYNCED.txt");
-        if (SD.rename(fname, newName)) {
-          Serial.println("Success! Renamed to: " + newName);
-          // 2x fast Green = Single file uploaded OK
-          blinkLed(0, 255, 0, 2, 100, 100);
-        } else {
-          Serial.println("Error: Failed to rename file: " + fname);
+      if (!scanFile.isDirectory()) {
+        String fname = String(scanFile.name());
+        if (!fname.startsWith("/")) fname = "/" + fname;
+        if (fname.startsWith("/log_") &&
+            fname.indexOf("_SYNCED") == -1 &&
+            fname.indexOf("_NOFIX") == -1 &&
+            fname.indexOf("_EMPTY") == -1) {
+          if (scanFile.size() == 0) {
+            emptyFiles.push_back(fname);
+          } else {
+            filesToSync.push_back(fname);
+          }
         }
+      }
+      scanFile.close();
+      scanFile = scanRoot.openNextFile();
+    }
+    scanRoot.close();
+
+    // Tag any 0-byte leftover logs (e.g. from unexpected power loss) as _EMPTY so they never break sync
+    for (const String& emptyName : emptyFiles) {
+      String tagged = emptyName;
+      if (tagged.endsWith(".txt")) {
+        tagged.replace(".txt", "_EMPTY.txt");
       } else {
-        Serial.println("Upload failed for: " + fname);
-        anyFailed = true;
-        // 3x fast Red = Single file failed
-        blinkLed(255, 0, 0, 3, 100, 100);
-        setPersistentStatus("Sync Failed (" + String(syncedCount) + "/" + String(totalToSync) + ")");
+        tagged += "_EMPTY";
+      }
+      if (SD.rename(emptyName, tagged)) {
+        Serial.println("Skipped empty 0-byte log and renamed to: " + tagged);
+      } else {
+        Serial.println("Skipped empty 0-byte log (rename failed): " + emptyName);
       }
     }
 
-    if (!anyFailed) {
-      setPersistentStatus("Sync OK (" + String(syncedCount) + "/" + String(totalToSync) + ")");
-      updateOLED("SYNC: Finished!");
-      if (appConfig.telegram_send_message) {
-        sendTelegramMessage("Successfully synced " + String(syncedCount) + " session(s).");
+    // Sort newest-first: timestamped /log_YYYYMMDD_... files first (descending), then fallback /log_N... files (descending)
+    auto isTimestampedLog = [](const String& name) -> bool {
+      if (name.length() < 14) return false;
+      for (int i = 5; i < 13; i++) {
+        if (!isDigit(name[i])) return false;
       }
-      // 3x long bright Green = Entire sync completed successfully
-      blinkLed(0, 255, 0, 3, 250, 150);
+      return name[13] == '_';
+    };
+    std::sort(filesToSync.begin(), filesToSync.end(), [&](const String& a, const String& b) {
+      bool aTs = isTimestampedLog(a);
+      bool bTs = isTimestampedLog(b);
+      if (aTs != bTs) return aTs; // Timestamped logs always sync before fallback counter logs
+      return a > b; // Descending (most recent first)
+    });
+
+    int totalToSync = (int)filesToSync.size();
+
+    if (totalToSync == 0) {
+      setPersistentStatus("Sync: No new files");
+      updateOLED("SYNC: No files.");
+      Serial.println(F("No new sessions to sync."));
+      if (appConfig.telegram_send_message && appConfig.telegram_send_if_empty) {
+        sendTelegramMessage("No new sessions to sync.");
+      }
+      outcome = SYNC_NO_FILES;
     } else {
-      if (appConfig.telegram_send_message) {
-        sendTelegramMessage("Sync finished with errors: synced " + String(syncedCount) + "/" + String(totalToSync) + " session(s).");
+      int attemptedCount = 0;
+      int syncedCount = 0;
+      bool anyFailed = false;
+
+      for (const String& fname : filesToSync) {
+        pumpGps();
+        attemptedCount++;
+        String msg = "Syncing: " + String(attemptedCount) + "/" + String(totalToSync);
+        updateOLED(msg);
+
+        bool success = true;
+        if (appConfig.telegram_send_log) {
+          success = uploadSingleFile(fname);
+        } else {
+          Serial.println("Skipping upload due to config, just renaming: " + fname);
+        }
+
+        if (success) {
+          syncedCount++;
+          String newName = fname;
+          newName.replace(".txt", "_SYNCED.txt");
+          if (SD.rename(fname, newName)) {
+            Serial.println("Success! Renamed to: " + newName);
+            // 2x fast Green = Single file uploaded OK
+            blinkLed(0, 255, 0, 2, 100, 100);
+          } else {
+            Serial.println("Error: Failed to rename file: " + fname);
+          }
+        } else {
+          Serial.println("Upload failed for: " + fname);
+          anyFailed = true;
+          // 3x fast Red = Single file failed
+          blinkLed(255, 0, 0, 3, 100, 100);
+          setPersistentStatus("Sync Failed (" + String(syncedCount) + "/" + String(totalToSync) + ")");
+        }
       }
-      // 3x alternating Red <-> Purple = Sync finished with errors
-      blinkLedAlt(255, 0, 0, 255, 0, 255, 3, 200);
+
+      if (!anyFailed) {
+        setPersistentStatus("Sync OK (" + String(syncedCount) + "/" + String(totalToSync) + ")");
+        updateOLED("SYNC: Finished!");
+        if (appConfig.telegram_send_message) {
+          sendTelegramMessage("Successfully synced " + String(syncedCount) + " session(s).");
+        }
+        outcome = SYNC_OK;
+      } else {
+        if (appConfig.telegram_send_message) {
+          sendTelegramMessage("Sync finished with errors: synced " + String(syncedCount) + "/" + String(totalToSync) + " session(s).");
+        }
+        outcome = SYNC_ERROR;
+      }
     }
   }
-  
-  // Safely tear down STA Wi-Fi
+
+  // Safely tear down Hotspot STA Wi-Fi and restore ESP-NOW on Channel 1 BEFORE playing final result blinks
+  // so the Pilot mirrors the exact Sync OK / No Files / Error confirmation pattern!
   WiFi.setAutoReconnect(false);
   WiFi.disconnect(true, false);
   WiFi.mode(WIFI_OFF);
   delay(50);
+
+  isSyncing = false;
+  ensureEspNowActive(false);
+  delayWithGps(50);
+
+  switch (outcome) {
+    case SYNC_WIFI_FAIL:
+      // 4x fast Yellow = Wi-Fi Hotspot connection failed
+      blinkLed(255, 200, 0, 4, 150, 150);
+      delayWithGps(400);
+      break;
+    case SYNC_NO_FILES:
+      // 2x slow Cyan/Teal = Connected OK, no new files to sync
+      blinkLed(0, 255, 180, 2, 250, 200);
+      delayWithGps(300);
+      break;
+    case SYNC_OK:
+      // 3x long bright Green = Entire sync completed successfully
+      blinkLed(0, 255, 0, 3, 250, 150);
+      break;
+    case SYNC_ERROR:
+      // 3x alternating Red <-> Purple = Sync finished with errors
+      blinkLedAlt(255, 0, 0, 255, 0, 255, 3, 200);
+      break;
+  }
 
   if (isWarmReboot) {
     Serial.println(F("Sync complete. Warm rebooting back to normal mode..."));
     ESP.restart();
   } else {
     Serial.println(F("In-place sync complete. Restoring previous radio state..."));
-    setRadioMode(prevRadioMode);
+    setRadioMode(prevRadioMode, true);
     pumpGps();
     updateOLED();
     Serial.println(F("In-place sync finished. Peripherals and GPS intact!"));
@@ -1243,7 +1384,7 @@ void setup() {
 
   // Setup NeoPixel
   pixels.begin();
-  pixels.setBrightness(50);
+  pixels.setBrightness(NEOPIXEL_BRIGHTNESS);
   setNeoPixel(0, 0, 255); // BLUE = Booting
 
   // Initialize OLED and show welcome screen immediately (if enabled)
@@ -1316,14 +1457,15 @@ void setup() {
     Serial.println(F("Error: Could not communicate with GPS at 115200 baud."));
   }
 
-  // Radios default to OFF (0 RF contention, 100% clean heap)
-  WiFi.mode(WIFI_OFF);
+  // Web AP and BT default to OFF, while Pilot ESP-NOW link is active from boot
   isApActive = false;
   isBtActive = false;
   btEverStarted = false;
   currentRadioMode = RADIO_OFF;
   radioStatusStr = "Radio: OFF";
-  Serial.println(F("Radios default to OFF. Press Button 2 (GPIO 27) to cycle: AP -> MOCK -> BT -> OFF."));
+  ensureEspNowActive(false);
+  sendPilotLedState(lastLedR, lastLedG, lastLedB);
+  Serial.println(F("AP/BT default to OFF (Pilot ESP-NOW link active). Press Button 2 (GPIO 27) to cycle: AP -> MOCK -> BT -> OFF."));
 
   // Web Server Routing
   server.on("/", handleRoot);
@@ -1489,6 +1631,7 @@ void loop() {
         if (!isLogging) {
           if (btEverStarted) {
             Serial.println(F("Bluetooth was active; performing warm reboot into clean SYNC mode..."));
+            notifyPilotSyncStarting();
             bootIntoSync = true;
             updateOLED("SYNC: Rebooting...");
             delay(800);
@@ -1526,6 +1669,40 @@ void loop() {
     }
   }
   lastWifiButtonState = wifiReading;
+
+  // 1f. Handle Remote Pilot Button Commands (ESP-NOW)
+  uint8_t pilotBtn = PILOT_BTN_NONE;
+  portENTER_CRITICAL(&pilotRxMux);
+  pilotBtn = pendingPilotBtn;
+  pendingPilotBtn = PILOT_BTN_NONE;
+  portEXIT_CRITICAL(&pilotRxMux);
+
+  if (pilotBtn == PILOT_BTN_START_STOP) {
+    Serial.println(F("[PILOT CMD] START/STOP button received!"));
+    forceOledUpdate = true;
+    if (isLogging) stopLogging();
+    else startLogging();
+  } else if (pilotBtn == PILOT_BTN_SYNC) {
+    Serial.printf("[PILOT CMD] SYNC button received! (btEverStarted=%d)\n", (int)btEverStarted);
+    forceOledUpdate = true;
+    if (!isLogging) {
+      if (btEverStarted) {
+        Serial.println(F("Bluetooth was active; performing warm reboot into clean SYNC mode..."));
+        notifyPilotSyncStarting();
+        bootIntoSync = true;
+        updateOLED("SYNC: Rebooting...");
+        delay(800);
+        ESP.restart();
+      } else {
+        Serial.println(F("Bluetooth was never initialized; performing 100% IN-PLACE SYNC..."));
+        syncAllLogs(false);
+      }
+    } else {
+      Serial.println(F("Cannot sync while logging. Stop logging first."));
+      // 3x fast Red <-> Yellow = Sync refused while logging
+      blinkLedAlt(255, 0, 0, 255, 200, 0, 3, 120);
+    }
+  }
 
   if (forceOledUpdate) {
     splashActive = false;
@@ -1622,6 +1799,11 @@ void loop() {
         lastBlinkTime = millis();
       }
     }
+  }
+
+  // 3b. Periodic Pilot LED state heartbeat (ensures newly powered pilot syncs solid states)
+  if (isEspNowActive && (millis() - lastPilotLedSendTime >= PILOT_HEARTBEAT_MS)) {
+    sendPilotLedState(lastLedR, lastLedG, lastLedB);
   }
 
   // 4. Update OLED and Debug Output
