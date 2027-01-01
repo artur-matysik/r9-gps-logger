@@ -8,9 +8,8 @@ A high-performance motorcycle GPS telemetry logger and lap timer ecosystem built
 
 ```mermaid
 flowchart LR
-    A["ESP32 Logger\n(Tail Unit: 10Hz GNSS)"] -->|"Bluetooth SPP\n(Realtime)"| B["RaceChrono\n(Android)"]
-    A -->|"Micro SD Card\n(NMEA Logs)"| A
-    A -->|"ESP-NOW Broadcast\n(~2ms Latency)"| R["Cockpit Receiver\n(XIAO S3 + WS2812 Pace LED)"]
+    A["ESP32-S3 Logger\n(Tail Unit: 10Hz GNSS)"] -->|"Micro SD Card\n(NMEA Logs)"| A
+    A <-->|"ESP-NOW Bidirectional\n(~2ms Latency)"| P["Handlebar Pilot\n(XIAO S3 + 2.42\" OLED + 8-LED Strip)"]
     A -->|"Local Wi-Fi\n(HTTP Dump ~310 KB/s)"| C["Android Relay App\n(Background Service)"]
     C -->|"Cellular Data\n(Store-and-Forward)"| D["Homelab Backend\n(Node.js / Express)"]
     D -->|"Session Data"| E["React PWA Visualizer\n(ECharts + Google Maps)"]
@@ -21,8 +20,8 @@ flowchart LR
 
 ## Subproject Documentation
 
-* **[Main Firmware (ESP32 C++)](firmware/README.md):** Tail unit firmware, SD card SPI, WS2812 status LED, Web UI, and ESP-NOW telemetry broadcasting.
-* **[Cockpit Receiver Firmware (XIAO ESP32-S3)](firmware_receiver/README.md):** Wireless cockpit pace receiver, 3.7V LiPo wiring, and dynamic WS2812 delta-speed color gradient indicator.
+* **[Main Firmware (XIAO ESP32S3 Plus)](firmware/README.md):** Headless tail unit firmware, 10Hz NEO-8M GNSS, SD card SPI, WS2812 status LED, SoftAP Web UI, and ESP-NOW link.
+* **[Pilot Firmware (XIAO ESP32-S3)](firmware_pilot/README.md):** Handlebar remote controller with 2.42" SPI OLED, 8-LED WS2812 strip, and remote Start/Stop & Sync buttons over bidirectional ESP-NOW.
 * **[Android Relay App (Kotlin)](android-relay/README.md):** Background store-and-forward service solving ESP32 TCP Bandwidth-Delay Product (BDP) bottlenecks over cellular networks.
 * **[Web Application (React PWA)](web-app/README.md):** Interactive Google Maps GPS trajectory visualization, synchronized ECharts speed curves, and Turf.js lap detection.
 * **[Backend API (Node.js)](backend/README.md):** Telemetry file parsing, session indexing, and persistent volume storage.

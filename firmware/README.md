@@ -1,125 +1,69 @@
-# R9 GPS Logger — ESP32 Firmware
+# R9 GPS Logger — Main Unit Firmware (`firmware`)
 
-Firmware for the R9 GPS Logger built on the ESP32-WROOM-32E and u-blox NEO-8M GNSS module. The logger writes high-frequency NMEA track data to an external Micro SD Card, streams telemetry over Classic Bluetooth to RaceChrono, hosts a local Wi-Fi Web Dashboard, and features an OLED status display.
+Compact, headless main-unit firmware for the **Seeed Studio XIAO ESP32S3 Plus** and **u-blox NEO-8M GNSS** module. Designed to tuck under the motorcycle seat, pairing wirelessly over ESP-NOW with the handlebar **Pilot (`firmware_pilot`)** while keeping a local WS2812 RGB status LED and physical `START/STOP`, `SYNC`, and `BOOT` button controls.
 
 ---
 
-## Hardware & Wiring
+## Hardware & Wiring (Seeed XIAO ESP32S3 Plus)
 
 ### Pinout Table
 
-| Component | ESP32 Pin | Notes |
-| :--- | :--- | :--- |
-| **GPS Module TX** | **GPIO 25 (RX2)** | Serial GPS data from NEO-8M to ESP32 |
-| **GPS Module RX** | **GPIO 26 (TX2)** | Configuration commands from ESP32 to NEO-8M |
-| **GPS VCC / GND** | **3V3 or 5V / GND** | Ensure common ground |
-| **WS2812 NeoPixel** | **GPIO 16** | Status RGB indicator LED |
-| **OLED SDA** | **GPIO 21** | 1.3" SH1106 I2C Data line (Software I2C) |
-| **OLED SCL** | **GPIO 22** | 1.3" SH1106 I2C Clock line (Software I2C) |
-| **SD Card CS** | **GPIO 5** | SPI Chip Select |
-| **SD Card MOSI** | **GPIO 23** | SPI Master Out Slave In |
-| **SD Card MISO** | **GPIO 19** | SPI Master In Slave Out |
-| **SD Card SCK** | **GPIO 18** | SPI Clock (Configured for 40MHz SPI) |
-| **BOOT Button** | **GPIO 0** | Hardcoded to Toggle Logging (Start / Stop) |
-| **Button 1 (SYNC)** | **GPIO 14** | Initiates Sync upload sequence (In-place if BT off; warm reboot if BT active) |
-| **Button 2 (RADIO)** | **GPIO 27** | Cycles Radio Mode: OFF $\rightarrow$ AP $\rightarrow$ MOCK $\rightarrow$ BT $\rightarrow$ OFF |
-| **Button 3 (RATE)** | **GPIO 33** | Cycles GPS rate (1Hz $\rightarrow$ 5Hz $\rightarrow$ 10Hz) |
-| **Button 4 (LOG)** | **GPIO 32** | External Toggle Logging button |
+| Component | Pin | XIAO Pin | ESP32-S3 GPIO | Notes |
+| :--- | :--- | :--- | :--- | :--- |
+| **MicroSD Card** | `CS` | **D7** | `GPIO44` | Hardware SPI Chip Select |
+| **MicroSD Card** | `SCK` | **D8** | `GPIO7` | Hardware SPI Clock (40 MHz $\rightarrow$ 20 MHz $\rightarrow$ 4 MHz fallback) |
+| **MicroSD Card** | `MISO` | **D9** | `GPIO8` | Hardware SPI MISO |
+| **MicroSD Card** | `MOSI` | **D10** | `GPIO9` | Hardware SPI MOSI |
+| **MicroSD Card** | `VCC / GND` | **3V3 / GND** | — | Use a **3.3V-native** microSD breakout |
+| **NEO-8M GPS** | `TX` | **D4** | `GPIO5` | GPS TX $\rightarrow$ XIAO RX (`Serial1` RX) |
+| **NEO-8M GPS** | `RX` | **D5** | `GPIO6` | GPS RX $\leftarrow$ XIAO TX (`Serial1` TX) |
+| **NEO-8M GPS** | `VCC / GND` | **3V3 / GND** | — | 115200 baud, 10 Hz default |
+| **WS2812 RGB LED** | `DIN` | **D0** | `GPIO1` | Local status LED (mirrored to Pilot over ESP-NOW) |
+| **WS2812 RGB LED** | `VCC / GND` | **3V3 / GND** | — | Brightness `50/255` |
+| **START/STOP Button** | `NO / COM` | **D1 / GND** | `GPIO2` | Momentary switch to `GND` (`INPUT_PULLUP`) |
+| **SYNC Button** | `NO / COM` | **D2 / GND** | `GPIO3` | Momentary switch to `GND` (`INPUT_PULLUP`) |
+| **3.7V LiPo Battery** | `BAT+ / BAT-` | **Back Pads** | — | Wire a mini slide switch in series with `BAT+` |
+| **Onboard BOOT** | — | **BOOT** | `GPIO0` | Short press: Start/Stop · Long press (1.5s): Cycle Radio |
+
+> **Note:** Snap the included external u.FL Wi-Fi/BLE antenna onto the XIAO ESP32S3 Plus for reliable Pilot ESP-NOW and Hotspot Sync range.
 
 ---
 
-## Status LED Feedback (WS2812 — Blind Operation Guide)
-
-### Continuous States
-* **Solid Blue:** Booting and initializing peripherals.
-* **Double-Red Pulse (every ~1s):** SD card missing or failed to mount.
-* **Blinking Yellow (500ms):** Standby — waiting for GPS satellite fix.
-* **Solid Green:** Standby — GPS locked & SD ready.
-* **Red Heartbeat (700ms ON / 300ms OFF):** **RECORDING** with valid GPS lock.
-* **Alternating Red ↔ Yellow (300ms):** **RECORDING** without GPS lock.
-
-### Action & Sync Confirmations
-* **3x Fast Red:** Recording **STARTED**.
-* **2x Long Green:** Recording **STOPPED** (saved with valid GPS fix).
-* **3x Orange/Yellow:** Recording **STOPPED** (saved as `_NOFIX.txt` or `_EMPTY.txt` and excluded from auto-sync). Note: active logs are flushed to the SD card every 1 second so sudden power loss loses at most 1 second of data.
-* **4x Fast Red:** SD error (missing card or open failed).
-* **Fast Blinking Purple:** Sync — connecting to Wi-Fi Hotspot.
-* **Solid Purple → Alternating Purple ↔ Cyan:** Sync — connected & actively uploading (toggles every 10%).
-* **2x Fast Green / 3x Fast Red:** Per-file upload OK / failed.
-* **3x Long Bright Green:** Sync finished — all files OK.
-* **2x Slow Cyan/Teal:** Sync finished — no new files.
-* **3x Alternating Red ↔ Purple:** Sync finished with errors.
-* **4x Fast Yellow:** Sync aborted — Wi-Fi Hotspot unreachable.
-* **3x Fast Red ↔ Yellow:** Sync refused — stop logging first.
-* **1x / 2x / 3x White Blinks:** GPS rate set to **1 Hz** / **5 Hz** / **10 Hz**.
-* **2x Cyan / White / Blue / Orange Blinks:** Radio mode switched to `AP` / `MOCK` / `BT` / `OFF`.
+## Architecture Highlights
+* **Headless Tail Unit:** Controlled wirelessly from the handlebar **Pilot (`firmware_pilot`)** over ESP-NOW, with local physical `START/STOP` (`D1`), `SYNC` (`D2`), and `BOOT` button fallbacks.
+* **100% In-Place Hotspot Sync:** Runs Wi-Fi STA uploads directly in-place with zero reboots and full free SRAM, preserving GPS lock and mirroring syncing/outcome states back to the Pilot.
+* **Radio Modes:** `RADIO_OFF` (Pilot ESP-NOW active) $\rightarrow$ `RADIO_AP` (Web UI at `http://192.168.4.1/`) $\rightarrow$ `RADIO_MOCK_ESP_NOW` (10 Hz telemetry mock) $\rightarrow$ `RADIO_OFF`.
+* **Built-in USB + LiPo UPS:** Powered by motorcycle USB-C when plugged in (while trickle-charging the LiPo at ~100 mA) and seamlessly fails over to the LiPo battery when unplugged.
 
 ---
 
-## Configuration
+## Controls
 
-### 1. Compile-Time Configuration & Pin Mappings (`src/config.h`)
-Private credentials, button pin mappings, and default button function assignments are defined in `src/config.h`:
-1. Copy `src/config_example.h` to `src/config.h`:
-   ```bash
-   cp src/config_example.h src/config.h
+### Pilot Remote (`firmware_pilot`, ESP-NOW Channel 1)
+* **START/STOP Button:** Starts or stops 10 Hz NMEA logging to SD (flushed every 1 second for crash/power-loss resilience).
+* **SYNC Button:** Triggers 100% in-place Wi-Fi Hotspot upload to the Android Relay (`http://<gatewayIP>:8000/api/sessions/upload-raw`), mirroring purple syncing state and final outcome blinks back to the Pilot.
+
+### Physical Buttons (`D1`, `D2`, and Onboard `BOOT`)
+* **START/STOP (`D1` / `GPIO2` to `GND`):** Toggle Start/Stop logging.
+* **SYNC (`D2` / `GPIO3` to `GND`):** Trigger 100% in-place Wi-Fi Hotspot sync (refused if actively logging).
+* **Onboard `BOOT` (`GPIO0`):** Short press (< 1.5s) toggles Start/Stop logging; long press ($\ge$ 1.5s) cycles Radio Mode (`OFF` $\rightarrow$ `AP` $\rightarrow$ `MOCK` $\rightarrow$ `OFF`).
+
+### USB-C Serial Commands (115200 baud)
+* `l` or `4`: Toggle Start/Stop logging
+* `s` or `1`: Trigger Wi-Fi Sync
+* `r` or `2`: Cycle Radio Mode (`OFF` / `AP` / `MOCK`)
+* `3`: Cycle GPS Rate (`1 Hz` / `5 Hz` / `10 Hz`)
+* `?` or `c`: Print system status & free heap
+
+---
+
+## Configuration & Building
+
+1. Copy `src/config_example.h` to `src/config.h` and fill in your Hotspot SSID/password and Telegram credentials (`src/config.h` is gitignored).
+2. Build & flash with PlatformIO:
+   ```powershell
+   cd firmware
+   & "$env:USERPROFILE\.platformio\penv\Scripts\pio.exe" run
+   & "$env:USERPROFILE\.platformio\penv\Scripts\pio.exe" run -t upload
+   & "$env:USERPROFILE\.platformio\penv\Scripts\pio.exe" device monitor
    ```
-2. Fill in your Hotspot SSID, password, Telegram credentials, and customize button pins / assignments if desired (`DEFAULT_BTN_WIFI 2`, `DEFAULT_BTN_SYNC 1`, etc.).
-3. Note: `src/config.h` is gitignored. Never commit real credentials!
-
-### 2. Runtime Settings (`config.json`)
-The firmware also reads optional runtime preferences from `/config.json` on the root of the Micro SD card (which will override compile-time defaults if present):
-```json
-{
-  "bluetooth": { "stream": true },
-  "logging": { "frequency_hz": 10, "timezone_offset": 8.0 },
-  "telegram": {
-    "send_log": true,
-    "send_message": true,
-    "send_if_empty": false
-  },
-  "buttons": { "start_stop": 4, "rate": 3, "sync": 1, "wifi": 2 }
-}
-```
-*A master template is provided in the repository root: `config_example.json`.*
-
----
-
-## Building & Flashing
-
-The firmware is built using [PlatformIO](https://platformio.org/).
-
-### Prerequisites
-* PlatformIO Core (CLI) or PlatformIO IDE extension in VS Code.
-
-### Commands
-```bash
-cd firmware
-
-# Compile firmware
-pio run
-
-# Flash to ESP32 over USB
-pio run -t upload
-
-# Open Serial Monitor (115200 baud)
-pio device monitor
-```
-
----
-
-## Wireless Operation & Radio Modes
-By default, all radios (Wi-Fi and Bluetooth) are **OFF on boot** to ensure 0% RF interference, peak battery life, and maximal GPS precision.
-
-Press **Button 2 (GPIO 27)** to cycle through the available radio modes:
-1. **`Radio: AP (Web)`** (2x Cyan Blinks): Starts the Wi-Fi Access Point (`R9-GPS-Logger`, open). Navigate to `http://192.168.4.1/` to browse logs, change settings, or live monitor telemetry.
-2. **`Radio: BT (Chrono)`** (2x Blue Blinks): Starts Bluetooth Classic SPP (`R9-GPS-Logger`). Pair in Android and select external GPS in RaceChrono.
-3. **`Radio: AP + BT`** (2x Magenta Blinks): Both Web UI Access Point and Bluetooth Classic active concurrently.
-4. **`Radio: MOCK SEND`** (2x White Blinks): Transmits low-latency ESP-NOW telemetry packets to the cockpit receiver, modulating speed delta between -10 km/h and +5 km/h.
-5. **`Radio: OFF`** (2x Yellow Blinks): Turns all radios OFF.
-
-### Cloud Sync Behavior (Button 1)
-* **Newest-First Ordering:** Unsynced sessions are sorted newest-first (timestamped `/log_YYYYMMDD_...` logs descending) so the most recent track session always uploads first.
-* **No-Fix Protection:** Sessions that never acquired a valid GPS lock are tagged `_NOFIX.txt` when logging stops; they remain on the SD card for diagnostics but are excluded from auto-sync.
-* **If Bluetooth was NEVER turned on:** Pressing Button 1 performs **100% in-place Wi-Fi sync** without rebooting. It uploads all unsynced sessions to the Android Relay, updates the display, and keeps running seamlessly.
-* **If Bluetooth was activated:** Pressing Button 1 automatically triggers a clean warm reboot into sync mode (`bootIntoSync` in RTC memory), ensuring 100% of the 2.4 GHz radio airtime is dedicated to the high-speed upload before rebooting back to normal mode.
