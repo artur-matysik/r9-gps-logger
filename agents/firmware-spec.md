@@ -223,12 +223,29 @@ struct __attribute__((packed)) PilotCommandPacket { // 8 bytes (Pilot -> Main)
 
 ### Pilot Unit Behavior (`firmware_pilot` — Seeed XIAO ESP32-S3)
 * **Hardware Wiring:**
-  * WS2812 RGB LED panel on `D10` (`GPIO9`), driven via `rgbLedWrite()` scaled by the packet's `brightness` value.
+  * **WS2812 8-LED Strip:** `DIN` $\rightarrow$ `D3` (`GPIO4`), `VCC` $\rightarrow$ `5V` (USB-C) or `3V3` (LiPo), `GND` $\rightarrow$ `GND`, driven via `Adafruit_NeoPixel` (8 LEDs) scaled by the packet's `brightness` value.
   * **SYNC Button:** `D0` (`GPIO1`) wired to `GND` (`INPUT_PULLUP`, 50ms debounce).
   * **START/STOP Button:** `D1` (`GPIO2`) wired to `GND` (`INPUT_PULLUP`, 50ms debounce).
-  * **1.3" SH1106 I2C OLED (128x64):** `SDA` $\rightarrow$ `D4` (`GPIO5`), `SCL` $\rightarrow$ `D5` (`GPIO6`), `VCC` $\rightarrow$ `3V3`, `GND` $\rightarrow$ `GND` (Hardware I2C at 400 kHz via `U8g2`).
+  * **2.42" SSD1309 SPI OLED (128x64):** `SCL`/`SCK` $\rightarrow$ `D8` (`GPIO7`), `SDA`/`MOSI` $\rightarrow$ `D10` (`GPIO9`), `CS` $\rightarrow$ `D9` (`GPIO8`), `DC` $\rightarrow$ `D5` (`GPIO6`), `RES` $\rightarrow$ `D4` (`GPIO5`), `VCC` $\rightarrow$ `3V3`, `GND` $\rightarrow$ `GND` (Hardware 4-wire SPI via `U8g2`).
 * **OLED Speed Display:** Displays current GPS speed in large 42px numerals (`u8g2_font_logisoso42_tr`) with `km/h` label, `REC` badge when logging, `---` + `NO FIX` when waiting for GPS lock, `SYNCING` during Hotspot upload, and `NO LINK` when disconnected.
 * **Auto-Pairing:** Listens on `PILOT_ESPNOW_CHANNEL` (channel 1). On receiving the first valid `PilotLedPacket`, locks onto the main unit's MAC address and registers it as a unicast ESP-NOW peer.
-* **Reliable Command TX:** Each button press sends a unicast `PilotCommandPacket` to the paired main unit 3 times (25ms apart, non-blocking) with the same `seq` for RF resilience. Pressing a button while disconnected flashes dim red twice on `D10`.
+* **Reliable Command TX:** Each button press sends a unicast `PilotCommandPacket` to the paired main unit 3 times (25ms apart, non-blocking) with the same `seq` for RF resilience. Pressing a button while disconnected flashes dim red twice on the LED strip.
 * **Syncing Indicator:** When `PILOT_FLAG_SYNCING` is received and the main unit goes off-channel for Hotspot upload, the Pilot keeps pairing intact and displays a purple pulsing animation (`300ms ON / 300ms OFF`, up to `PILOT_SYNC_TIMEOUT_MS` = 120s) until the main unit returns on Channel 1 to mirror the final sync outcome blinks.
-* **Searching Indicator:** If no packet is received for >3000ms (`PILOT_LINK_TIMEOUT_MS`) outside of sync, clears pairing and shows a slow soft-blue pulse (200ms ON / 1300ms OFF) on `D10` until the main unit comes back in range.
+* **Searching Indicator:** If no packet is received for >3000ms (`PILOT_LINK_TIMEOUT_MS`) outside of sync, clears pairing and shows a slow soft-blue pulse (200ms ON / 1300ms OFF) on the LED strip until the main unit comes back in range.
+
+---
+
+## 9. Compact Headless Main Unit (`firmware_esp32s3` — Seeed XIAO ESP32S3 Plus)
+A compact, headless variant of the main logger targeting the **Seeed Studio XIAO ESP32S3 Plus** (dropping the OLED, 4 external buttons, external LiPo charger, and Bluetooth Classic).
+
+### Hardware Pinout
+* **MicroSD Card (Hardware SPI, 40 MHz $\rightarrow$ 20 MHz $\rightarrow$ 4 MHz fallback):** `CS` = `D7` (`GPIO44`), `SCK` = `D8` (`GPIO7`), `MISO` = `D9` (`GPIO8`), `MOSI` = `D10` (`GPIO9`), `VCC` = `3V3`.
+* **u-blox NEO-8M GPS (`Serial1`, 8192-byte RX buffer, 115200 baud):** `GPS TX` $\rightarrow$ `D4` (`GPIO5` RX), `GPS RX` $\leftarrow$ `D5` (`GPIO6` TX), `VCC` = `3V3`.
+* **WS2812 RGB Status LED:** `DIN` = `D0` (`GPIO1`), `VCC` = `3V3` (mirrors full blind-operation LED state to `firmware_pilot` over ESP-NOW).
+* **Physical Buttons (`INPUT_PULLUP` to `GND`):** `START/STOP` = `D1` (`GPIO2`), `SYNC` = `D2` (`GPIO3`).
+* **Onboard `BOOT` Button (`GPIO0`):** Short press (< 1.5s) toggles `START/STOP` logging; long press ($\ge$ 1.5s) cycles Radio Mode.
+* **Power:** USB-C (motorcycle 5V) + 3.7V LiPo on `BAT+` (via mini slide switch) / `BAT-` for automatic UPS failover and ~100 mA onboard trickle charging.
+
+### Architectural Differences vs Classic ESP32 (`firmware`)
+* **No Classic Bluetooth:** ESP32-S3 has no Bluetooth Classic (`BluetoothSerial` removed). Radio modes cycle `RADIO_OFF` $\rightarrow$ `RADIO_AP` $\rightarrow$ `RADIO_MOCK_ESP_NOW` $\rightarrow$ `RADIO_OFF`.
+* **Always 100% In-Place Sync:** Without Bluedroid in memory, `syncAllLogs()` always runs in-place without warm reboots, keeping full SRAM and GPS lock while preserving identical Android Relay 8KB chunk streaming, newest-first ordering, Telegram summary notifications, and Pilot ESP-NOW sync handoff/outcome mirroring.

@@ -1,7 +1,8 @@
 #include <Arduino.h>
 #include <WiFi.h>
-#include <Wire.h>
+#include <SPI.h>
 #include <U8g2lib.h>
+#include <Adafruit_NeoPixel.h>
 #include <esp_now.h>
 #include <esp_wifi.h>
 #include <esp_idf_version.h>
@@ -10,14 +11,21 @@
 #include "pilot_packet.h"
 
 // XIAO ESP32-S3 Pin Assignments
-#define RGB_LED_PIN        9   // D10 = GPIO9  (WS2812 RGB LED panel)
+#define RGB_LED_PIN        4   // D3  = GPIO4  (WS2812 8-LED strip DIN)
+#define NUM_LEDS           8   // 8-LED WS2812 stick
 #define BTN_SYNC_PIN       1   // D0  = GPIO1  (SYNC button -> wired to GND)
 #define BTN_START_STOP_PIN 2   // D1  = GPIO2  (START/STOP button -> wired to GND)
-#define OLED_SDA_PIN       5   // D4  = GPIO5  (I2C SDA -> 1.3" SH1106 OLED)
-#define OLED_SCL_PIN       6   // D5  = GPIO6  (I2C SCL -> 1.3" SH1106 OLED)
+#define OLED_SCK_PIN       7   // D8  = GPIO7  (Hardware SPI SCK  -> 2.42" SSD1309 SCL)
+#define OLED_MOSI_PIN      9   // D10 = GPIO9  (Hardware SPI MOSI -> 2.42" SSD1309 SDA)
+#define OLED_RES_PIN       5   // D4  = GPIO5  (Reset             -> 2.42" SSD1309 RES)
+#define OLED_DC_PIN        6   // D5  = GPIO6  (Data/Command      -> 2.42" SSD1309 DC)
+#define OLED_CS_PIN        8   // D9  = GPIO8  (Chip Select       -> 2.42" SSD1309 CS)
 
-// 1.3" 128x64 SH1106 OLED on Hardware I2C (D4=SDA, D5=SCL)
-U8G2_SH1106_128X64_NONAME_F_HW_I2C u8g2(U8G2_R0, /* reset=*/ U8X8_PIN_NONE);
+// 2.42" 128x64 SSD1309 OLED on Hardware 4-wire SPI (D8=SCK, D10=MOSI, D9=CS, D5=DC, D4=RES)
+U8G2_SSD1309_128X64_NONAME0_F_4W_HW_SPI u8g2(U8G2_R0, /* cs=*/ OLED_CS_PIN, /* dc=*/ OLED_DC_PIN, /* reset=*/ OLED_RES_PIN);
+
+// 8-LED WS2812 NeoPixel strip on D3 (GPIO4)
+Adafruit_NeoPixel strip(NUM_LEDS, RGB_LED_PIN, NEO_GRB + NEO_KHZ800);
 
 #define BTN_DEBOUNCE_MS    50
 #define CMD_RETRIES        3   // Total transmissions per button press (deduped by Main Unit)
@@ -133,12 +141,20 @@ static uint8_t scaleChannel(uint8_t value, uint8_t brightness) {
   return (uint8_t)(((uint16_t)value * (uint16_t)brightness) / 255U);
 }
 
+static void setStripColor(uint8_t r, uint8_t g, uint8_t b) {
+  uint32_t c = strip.Color(r, g, b);
+  for (int i = 0; i < NUM_LEDS; i++) {
+    strip.setPixelColor(i, c);
+  }
+  strip.show();
+}
+
 static void applyRgb(uint8_t r, uint8_t g, uint8_t b, uint8_t brightness) {
   uint8_t effectiveBrightness = (PILOT_BRIGHTNESS_OVERRIDE > 0) ? PILOT_BRIGHTNESS_OVERRIDE : brightness;
   uint8_t sr = scaleChannel(r, effectiveBrightness);
   uint8_t sg = scaleChannel(g, effectiveBrightness);
   uint8_t sb = scaleChannel(b, effectiveBrightness);
-  rgbLedWrite(RGB_LED_PIN, sr, sg, sb);
+  setStripColor(sr, sg, sb);
 }
 
 static void registerMainUnitPeer(const uint8_t *mac) {
@@ -179,9 +195,9 @@ static void triggerRemoteButton(const PilotButton &btn, bool connected, const ui
     Serial.printf("[PILOT] %s pressed while disconnected (ignored).\n", btn.label);
     // Quick 2x dim red flash to indicate command could not be sent
     for (int i = 0; i < 2; i++) {
-      rgbLedWrite(RGB_LED_PIN, 40, 0, 0);
+      setStripColor(40, 0, 0);
       delay(60);
-      rgbLedWrite(RGB_LED_PIN, 0, 0, 0);
+      setStripColor(0, 0, 0);
       delay(60);
     }
     return;
@@ -268,12 +284,13 @@ void setup() {
   pinMode(BTN_SYNC_PIN, INPUT_PULLUP);
   pinMode(BTN_START_STOP_PIN, INPUT_PULLUP);
 
-  // Clear RGB LED immediately on boot
-  rgbLedWrite(RGB_LED_PIN, 0, 0, 0);
+  // Clear 8-LED WS2812 strip immediately on boot
+  strip.begin();
+  strip.clear();
+  strip.show();
 
-  // Initialize 1.3" SH1106 OLED on Hardware I2C (D4=SDA, D5=SCL)
-  Wire.begin(OLED_SDA_PIN, OLED_SCL_PIN);
-  Wire.setClock(400000);
+  // Initialize 2.42" SSD1309 OLED on Hardware SPI (D8=SCK, D10=MOSI, D9=CS, D5=DC, D4=RES)
+  SPI.begin(OLED_SCK_PIN, -1, OLED_MOSI_PIN, OLED_CS_PIN);
   u8g2.begin();
   renderOled(OLED_MODE_SEARCHING, -1, false);
 
@@ -295,11 +312,12 @@ void setup() {
   if (esp_now_init() == ESP_OK) {
     esp_now_register_recv_cb(OnDataRecv);
     Serial.println("\n==========================================");
-    Serial.println("  R9 PILOT - LED + Buttons + OLED Speed");
+    Serial.println("  R9 PILOT - 8-LED Strip + Buttons + 2.42\" SPI OLED");
     Serial.printf("  Pilot MAC : %s\n", WiFi.macAddress().c_str());
-    Serial.printf("  Channel   : %d | RGB: GPIO%d (D10)\n", PILOT_ESPNOW_CHANNEL, RGB_LED_PIN);
+    Serial.printf("  Channel   : %d | RGB Strip (%d LEDs): GPIO%d (D3)\n", PILOT_ESPNOW_CHANNEL, NUM_LEDS, RGB_LED_PIN);
     Serial.printf("  Buttons   : SYNC=GPIO%d (D0), START/STOP=GPIO%d (D1)\n", BTN_SYNC_PIN, BTN_START_STOP_PIN);
-    Serial.printf("  OLED I2C  : SDA=GPIO%d (D4), SCL=GPIO%d (D5)\n", OLED_SDA_PIN, OLED_SCL_PIN);
+    Serial.printf("  OLED SPI  : SCK=GPIO%d (D8), MOSI=GPIO%d (D10), CS=GPIO%d (D9), DC=GPIO%d (D5), RES=GPIO%d (D4)\n",
+                  OLED_SCK_PIN, OLED_MOSI_PIN, OLED_CS_PIN, OLED_DC_PIN, OLED_RES_PIN);
     Serial.println("  Waiting for Main Unit...");
     Serial.println("==========================================");
   } else {
@@ -415,7 +433,7 @@ void loop() {
     bool wantOn = (now % 1500) < 200;
     if (wantOn != searchLedOn) {
       searchLedOn = wantOn;
-      rgbLedWrite(RGB_LED_PIN, 0, 0, searchLedOn ? 24 : 0);
+      setStripColor(0, 0, searchLedOn ? 24 : 0);
     }
 
     delay(10);
